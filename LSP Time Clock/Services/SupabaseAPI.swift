@@ -2,10 +2,12 @@ import Foundation
 
 // MARK: - Errors
 
-nonisolated enum SupabaseError: Error {
+nonisolated enum SupabaseError: Error, Sendable {
     /// No device password has been entered yet — not a failure, just "off".
     case notConfigured
     case invalidURL
+    /// The request never got an HTTP answer (offline, DNS, timeout,
+    /// cancelled). Treated as "offline", never as a credential problem.
     case transport(String)
     case unauthorized
     /// Signed in fine, but the account isn't allowed to touch the
@@ -33,6 +35,39 @@ nonisolated enum SupabaseError: Error {
         case .decoding(let detail):
             return "Unexpected server response: \(detail)"
         }
+    }
+
+    var isTransport: Bool {
+        if case .transport = self { return true }
+        return false
+    }
+
+    var isAuth: Bool {
+        switch self {
+        case .unauthorized, .forbidden, .notConfigured: return true
+        default: return false
+        }
+    }
+
+    var httpStatus: Int? {
+        if case .http(let status, _) = self { return status }
+        return nil
+    }
+
+    var httpBody: String {
+        if case .http(_, let body) = self { return body }
+        return message
+    }
+
+    /// True when the server rejected the *content* of a write — the case
+    /// where bisecting the batch can isolate the offending row(s). Route or
+    /// schema problems (`PGRST204` unknown column, `PGRST205` unknown table,
+    /// a 404 route) are systemic: every row would be "bad", so they fail
+    /// the stage instead of quarantining the whole queue.
+    var isRowLevelRejection: Bool {
+        guard case .http(let status, let body) = self else { return false }
+        guard [400, 409, 413, 422].contains(status) else { return false }
+        return !body.contains("PGRST204") && !body.contains("PGRST205")
     }
 }
 
@@ -89,6 +124,31 @@ nonisolated enum SupabaseDate {
         fractional.string(from: date)
     }
 
+    /// Full-precision (microsecond) value of a Postgres timestamp string.
+    ///
+    /// `Date` + `ISO8601DateFormatter` only keep milliseconds; Postgres
+    /// keeps microseconds. The pull cursor is compared and echoed back at
+    /// full precision — a millisecond-truncated cursor would make every row
+    /// in that millisecond "newer than the cursor" again and page forever.
+    static func microseconds(_ raw: String) -> Int64? {
+        let head: String
+        var fractionDigits = ""
+        var tail = ""
+        if let dot = raw.firstIndex(of: ".") {
+            head = String(raw[raw.startIndex..<dot])
+            var end = raw.index(after: dot)
+            while end < raw.endIndex, raw[end].isNumber { end = raw.index(after: end) }
+            fractionDigits = String(raw[raw.index(after: dot)..<end])
+            tail = String(raw[end...])
+        } else {
+            head = raw
+        }
+        guard let whole = plain.date(from: head + tail) ?? parse(head + tail) else { return nil }
+        var micros = String(fractionDigits.prefix(6))
+        while micros.count < 6 { micros += "0" }
+        return Int64(whole.timeIntervalSince1970.rounded()) * 1_000_000 + (Int64(micros) ?? 0)
+    }
+
     /// Rewrites the fractional-seconds run to exactly three digits (or
     /// removes an empty `.`), leaving the date and time-zone parts alone.
     /// Returns nil when there is nothing to fix.
@@ -124,10 +184,70 @@ nonisolated struct Lenient<Wrapped: Decodable>: Decodable {
     }
 }
 
+/// The two columns paging depends on, decoded independently of the full
+/// row so a row whose body fails to decode can still be counted, deferred
+/// and kept from silently moving the watermark past it.
+nonisolated struct RowKey: Decodable, Sendable, Equatable {
+    let id: UUID
+    /// Verbatim server string — full microsecond precision.
+    let updatedAtRaw: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case updatedAtRaw = "updated_at"
+    }
+}
+
+nonisolated struct PageRow<T: Decodable & Sendable>: Decodable, Sendable {
+    let key: RowKey?
+    let value: T?
+
+    init(key: RowKey?, value: T?) {
+        self.key = key
+        self.value = value
+    }
+
+    init(from decoder: any Decoder) throws {
+        key = try? RowKey(from: decoder)
+        value = try? T(from: decoder)
+    }
+}
+
+// MARK: - Transport
+
+/// The only thing `SupabaseAPI` needs from the network. Injected so the
+/// paging/quarantine/auth logic can run against a scripted fake server.
+nonisolated protocol SyncTransport: Sendable {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
+}
+
+nonisolated struct URLSessionTransport: SyncTransport {
+    let session: URLSession
+
+    init() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        // Never queue a request waiting for the studio Wi-Fi to come back;
+        // failing fast keeps state honest and the connectivity monitor
+        // triggers a fresh run the moment the network returns.
+        configuration.waitsForConnectivity = false
+        session = URLSession(configuration: configuration)
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+}
+
 // MARK: - Client
 
 /// Minimal hand-rolled Supabase client: GoTrue password/refresh grants plus
-/// the four PostgREST verbs the sync engine needs.
+/// the PostgREST verbs the sync engine needs.
 ///
 /// Declared as an `actor` so JSON encoding/decoding of a full history pull
 /// happens off the main thread — the rest of this target is MainActor by
@@ -135,16 +255,14 @@ nonisolated struct Lenient<Wrapped: Decodable>: Decodable {
 /// syncs a second later.
 actor SupabaseAPI {
 
-    private let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 30
-        // Never queue a request waiting for the studio Wi-Fi to come back;
-        // failing fast keeps `isSyncing` honest and the next trigger will
-        // try again in a couple of minutes anyway.
-        configuration.waitsForConnectivity = false
-        return URLSession(configuration: configuration)
-    }()
+    /// Total attempts for a request answered with 429 or 5xx.
+    static let maxAttempts = 3
+    /// Ceiling on a single back-off sleep, whatever `Retry-After` says.
+    static let maxRetryDelay: TimeInterval = 20
+
+    private let transport: any SyncTransport
+    private let credentials: CredentialStore
+    private let sleeper: @Sendable (TimeInterval) async throws -> Void
 
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -175,31 +293,54 @@ actor SupabaseAPI {
     private var refreshToken: String?
     private var expiresAt: Date?
 
-    init() {
-        accessToken = SupabaseConfig.accessToken
-        refreshToken = SupabaseConfig.refreshToken
-        expiresAt = SupabaseConfig.tokenExpiresAt
+    /// Server clock from the most recent response's `Date` header. Used to
+    /// judge watermark age without trusting the iPad's clock.
+    private(set) var lastServerDate: Date?
+
+    /// Requests sent, including retries. Diagnostics only.
+    private(set) var requestCount = 0
+
+    init(
+        transport: any SyncTransport = URLSessionTransport(),
+        credentials: CredentialStore = .live,
+        sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        }
+    ) {
+        self.transport = transport
+        self.credentials = credentials
+        self.sleeper = sleeper
+        accessToken = credentials.string(.accessToken)
+        refreshToken = credentials.string(.refreshToken)
+        expiresAt = credentials.tokenExpiresAt
     }
 
     // MARK: - Auth
 
-    var hasSession: Bool { !(accessToken ?? "").isEmpty }
+    var hasSession: Bool { !(accessToken ?? "").isEmpty || !(refreshToken ?? "").isEmpty }
+    var hasRefreshToken: Bool { !(refreshToken ?? "").isEmpty }
 
-    /// Explicit sign-in used by the admin Cloud Sync screen so a bad
-    /// password surfaces immediately instead of on the next background run.
+    /// Explicit sign-in used by the admin Cloud Sync screen.
     ///
     /// Verify-then-adopt: the candidate credentials are proven against
     /// GoTrue *before* anything replaces the session already in use, so a
-    /// typo on the admin screen can't sign a working kiosk out.
+    /// typo on the admin screen can't sign a working kiosk out. On success
+    /// the new credentials are persisted here, in the same step.
     func signIn(email: String, password: String) async throws {
         let token = try await fetchToken(
             grant: "password",
             body: ["email": email, "password": password]
         )
+        credentials.email = email
+        credentials.set(password, for: .password)
         adopt(token)
     }
 
     /// Cheapest path to a usable bearer token: reuse, refresh, re-login.
+    ///
+    /// Only a *definitive* rejection from GoTrue invalidates stored tokens.
+    /// A transport error, a 429 or a 5xx leaves everything exactly as it
+    /// was — the next run simply tries again.
     func ensureSignedIn() async throws {
         if let token = accessToken, !token.isEmpty,
            let expiresAt, expiresAt > Date().addingTimeInterval(60) {
@@ -208,29 +349,37 @@ actor SupabaseAPI {
 
         if let refreshToken, !refreshToken.isEmpty {
             do {
-                try await requestToken(grant: "refresh_token", body: ["refresh_token": refreshToken])
+                adopt(try await fetchToken(grant: "refresh_token", body: ["refresh_token": refreshToken]))
                 return
-            } catch {
-                // A revoked or rotated-out refresh token isn't fatal — fall
-                // through to a fresh password grant below.
+            } catch SupabaseError.unauthorized {
+                // Revoked / rotated-out refresh token: drop the dead session
+                // and fall through to a fresh password grant.
                 clearSession()
             }
         }
 
-        let email = SupabaseConfig.deviceEmail
-        let password = SupabaseConfig.devicePassword
-        guard !email.isEmpty, !password.isEmpty else { throw SupabaseError.notConfigured }
-        try await requestToken(grant: "password", body: ["email": email, "password": password])
+        let email = credentials.email
+        guard !email.isEmpty, let password = credentials.string(.password) else {
+            throw SupabaseError.notConfigured
+        }
+        adopt(try await fetchToken(grant: "password", body: ["email": email, "password": password]))
     }
 
     func clearSession() {
         accessToken = nil
         refreshToken = nil
         expiresAt = nil
-        SupabaseConfig.clearSession()
+        credentials.remove(.accessToken)
+        credentials.remove(.refreshToken)
+        credentials.tokenExpiresAt = nil
     }
 
-    private nonisolated struct TokenResponse: Decodable {
+    /// Forces the next request to refresh. Self-test hook, also used after a 401.
+    func expireAccessToken() {
+        expiresAt = .distantPast
+    }
+
+    private nonisolated struct TokenResponse: Decodable, Sendable {
         let accessToken: String
         let refreshToken: String?
         let expiresIn: Double?
@@ -259,10 +408,7 @@ actor SupabaseAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await perform(request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SupabaseError.transport("No HTTP response")
-        }
+        let (data, http) = try await perform(request)
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 400 || http.statusCode == 401 || http.statusCode == 403 {
                 throw SupabaseError.unauthorized
@@ -285,35 +431,24 @@ actor SupabaseAPI {
         }
         expiresAt = Date().addingTimeInterval(token.expiresIn ?? 3600)
 
-        SupabaseConfig.accessToken = accessToken
-        SupabaseConfig.refreshToken = refreshToken
-        SupabaseConfig.tokenExpiresAt = expiresAt
-    }
-
-    private func requestToken(grant: String, body: [String: String]) async throws {
-        do {
-            adopt(try await fetchToken(grant: grant, body: body))
-        } catch {
-            // Only a definitive rejection (400/401/403 → `.unauthorized`)
-            // invalidates what we have stored. Throwing away a perfectly
-            // good refresh token because the studio Wi-Fi blipped or GoTrue
-            // answered 429 would turn a transient hiccup into a kiosk that
-            // needs the password typed in again.
-            if case SupabaseError.unauthorized = error { clearSession() }
-            throw error
-        }
+        credentials.set(accessToken, for: .accessToken)
+        credentials.set(refreshToken, for: .refreshToken)
+        credentials.tokenExpiresAt = expiresAt
     }
 
     // MARK: - PostgREST
 
-    func fetch<T: Decodable & Sendable>(
+    /// One page of a keyset-paged pull. Rows whose body fails to decode
+    /// come back with `value == nil` (and, where possible, their `key`) so
+    /// the caller can count and defer them instead of losing them.
+    func fetchPage<T: Decodable & Sendable>(
         _ type: T.Type,
         table: String,
         query: [URLQueryItem]
-    ) async throws -> [T] {
+    ) async throws -> [PageRow<T>] {
         let data = try await restData(method: "GET", table: table, query: query, body: nil, prefer: nil)
         do {
-            return try decoder.decode([Lenient<T>].self, from: data).compactMap(\.value)
+            return try decoder.decode([PageRow<T>].self, from: data)
         } catch {
             throw SupabaseError.decoding(error.localizedDescription)
         }
@@ -383,6 +518,12 @@ actor SupabaseAPI {
                 resolvingAgainstBaseURL: false
             )
             components?.queryItems = query.isEmpty ? nil : query
+            // URLComponents leaves `+` alone, and PostgREST decodes a bare
+            // `+` as a space — which would corrupt any `+00:00` offset in a
+            // pull cursor.
+            if let encoded = components?.percentEncodedQuery {
+                components?.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+            }
             guard let url = components?.url else { throw SupabaseError.invalidURL }
 
             var request = URLRequest(url: url)
@@ -397,10 +538,7 @@ actor SupabaseAPI {
             }
             request.httpBody = body
 
-            let (data, response) = try await perform(request)
-            guard let http = response as? HTTPURLResponse else {
-                throw SupabaseError.transport("No HTTP response")
-            }
+            let (data, http) = try await perform(request)
 
             // One silent re-auth: access tokens expire on their own schedule
             // and a kiosk that has been asleep for a day will always land
@@ -423,12 +561,59 @@ actor SupabaseAPI {
         }
     }
 
-    private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        do {
-            return try await session.data(for: request)
-        } catch {
-            throw SupabaseError.transport(error.localizedDescription)
+    /// Sends one request, retrying 429 / 5xx a bounded number of times and
+    /// honouring `Retry-After`. Transport failures are not retried here —
+    /// they mean "offline", and the connectivity monitor re-triggers.
+    private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        var attempt = 0
+        while true {
+            attempt += 1
+            requestCount += 1
+            let data: Data
+            let http: HTTPURLResponse
+            do {
+                (data, http) = try await transport.send(request)
+            } catch {
+                throw SupabaseError.transport(error.localizedDescription)
+            }
+            if let header = http.value(forHTTPHeaderField: "Date"),
+               let serverDate = Self.httpDate(header) {
+                lastServerDate = serverDate
+            }
+
+            let retryable = http.statusCode == 429 || (500...599).contains(http.statusCode)
+            guard retryable, attempt < Self.maxAttempts else { return (data, http) }
+
+            let delay = min(
+                Self.maxRetryDelay,
+                Self.retryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                    ?? (pow(2, Double(attempt - 1)) + Double.random(in: 0...0.5))
+            )
+            do {
+                try await sleeper(delay)
+            } catch {
+                throw SupabaseError.transport("Cancelled")
+            }
         }
+    }
+
+    private static func retryAfter(_ header: String?) -> TimeInterval? {
+        guard let header = header?.trimmingCharacters(in: .whitespaces), !header.isEmpty else { return nil }
+        if let seconds = TimeInterval(header) { return max(0, seconds) }
+        if let date = httpDate(header) { return max(0, date.timeIntervalSinceNow) }
+        return nil
+    }
+
+    private static let httpDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "GMT")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f
+    }()
+
+    private static func httpDate(_ raw: String) -> Date? {
+        httpDateFormatter.date(from: raw)
     }
 
     /// Error bodies from PostgREST can be long; the toast/admin screen only

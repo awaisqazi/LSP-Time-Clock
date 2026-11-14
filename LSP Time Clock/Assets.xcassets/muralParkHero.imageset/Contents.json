@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "muralParkHero.jpg",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

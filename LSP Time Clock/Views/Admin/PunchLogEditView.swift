@@ -39,23 +39,38 @@ struct PunchLogEditView: View {
         actualClassesTaught != log.actualClassesTaught
     }
 
+    private var durationLabel: String {
+        let end = hasClockOut ? clockOut : .now
+        return DurationFormat.short(end.timeIntervalSince(clockIn))
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 if let employee = log.employee {
-                    Section("Instructor") {
+                    Section {
                         HStack(spacing: 12) {
                             EmployeeAvatar(employee: employee, size: 40)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(employee.displayName)
                                     .font(.system(size: 15, weight: .heavy, design: .rounded))
-                                if !employee.role.isEmpty {
-                                    Text(employee.role)
-                                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                                        .foregroundStyle(Theme.textMuted)
-                                }
+                                Text([employee.profileRole.displayName, employee.role]
+                                        .filter { !$0.isEmpty }
+                                        .joined(separator: " · "))
+                                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                                    .foregroundStyle(Theme.textMuted)
+                            }
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(durationLabel)
+                                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+                                    .monospacedDigit()
+                                Text(hasClockOut ? "shift length" : "still open")
+                                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                                    .foregroundStyle(Theme.textMuted)
                             }
                         }
+                        .accessibilityElement(children: .combine)
                     }
                 }
 
@@ -71,20 +86,20 @@ struct PunchLogEditView: View {
                     }
                 }
 
-                Section("Clock In") {
+                Section("Clock in") {
                     DatePicker("Time", selection: $clockIn)
                 }
 
-                Section("Clock Out") {
-                    Toggle("Has Clock Out", isOn: $hasClockOut)
+                Section("Clock out") {
+                    Toggle("Has clock out", isOn: $hasClockOut)
                     if hasClockOut {
                         DatePicker("Time", selection: $clockOut, in: clockIn...)
-                        Toggle("Forced Out", isOn: $wasForcedOut)
+                        Toggle("Forced out", isOn: $wasForcedOut)
                     }
                 }
 
-                Section("Shift Role") {
-                    Picker("Worked As", selection: $shiftRole) {
+                Section("Worked as") {
+                    Picker("Worked as", selection: $shiftRole) {
                         ForEach(ShiftRole.allCases) { role in
                             Text(role.displayName).tag(role)
                         }
@@ -104,7 +119,7 @@ struct PunchLogEditView: View {
                                 Text("\(n)").tag(n)
                             }
                         }
-                        Picker("Actually Taught", selection: $actualClassesTaught) {
+                        Picker("Actually taught", selection: $actualClassesTaught) {
                             // Cap the picker at the number scheduled so the
                             // admin can't accidentally enter something the
                             // model rejects (canSave guards this too).
@@ -136,6 +151,7 @@ struct PunchLogEditView: View {
                         showingDeleteConfirm = true
                     } label: {
                         Label("Delete Punch", systemImage: "trash")
+                            .foregroundStyle(Theme.danger)
                     }
                 }
             }
@@ -151,11 +167,12 @@ struct PunchLogEditView: View {
                 }
             }
             .onAppear(perform: loadFromLog)
+            .tint(Theme.goldInk)
             .alert("Delete this punch?", isPresented: $showingDeleteConfirm) {
                 Button("Cancel", role: .cancel) {}
                 Button("Delete", role: .destructive) { deletePunch() }
             } message: {
-                Text("This permanently removes the punch record. The instructor's clocked-in status will be re-synced.")
+                Text("This permanently removes the punch record. Their clocked-in status is updated to match.")
             }
         }
     }

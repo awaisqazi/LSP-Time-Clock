@@ -3,7 +3,7 @@ import SwiftData
 import UniformTypeIdentifiers
 
 /// Searchable, filterable employee roster. Top of the view holds quick
-/// actions (Bulk Import, Scan-to-Register, Export Roster) that admins use
+/// actions (Bulk Import, Badge Station, Download Template) that admins use
 /// most frequently; the list below is the primary navigation surface.
 struct AdminRosterView: View {
     @Environment(AppCoordinator.self) private var coordinator
@@ -13,27 +13,27 @@ struct AdminRosterView: View {
     @Query(sort: [SortDescriptor(\Employee.firstName), SortDescriptor(\Employee.lastName)])
     private var employees: [Employee]
 
-    enum StatusFilter: String, CaseIterable, Identifiable {
-        case active = "Active"
-        case inactive = "Inactive"
-        case all = "All"
-        var id: String { rawValue }
-    }
-
-    @State private var search = ""
-    @State private var filter: StatusFilter = .active
+    /// Search text and status filter live in `AdminSessionState` so they
+    /// survive opening someone's profile (which replaces this whole view)
+    /// and rotation.
+    @Bindable private var session = AdminSessionState.shared
     @State private var showImporter = false
+    @State private var searchOnOneRow = true
     @State private var rosterURL: URL?
     @State private var templateURL: URL?
     @FocusState private var searchFocused: Bool
 
     private var isCompact: Bool { hSizeClass == .compact }
 
+    private var trimmedSearch: String {
+        session.rosterSearch.trimmingCharacters(in: .whitespaces)
+    }
+
     private var filtered: [Employee] {
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let q = trimmedSearch.lowercased()
         return employees
             .filter { emp in
-                switch filter {
+                switch session.rosterFilter {
                 case .active:   return emp.isActive
                 case .inactive: return !emp.isActive
                 case .all:      return true
@@ -45,7 +45,8 @@ struct AdminRosterView: View {
                        emp.lastName.lowercased().contains(q) ||
                        emp.email.lowercased().contains(q) ||
                        emp.role.lowercased().contains(q) ||
-                       emp.rfidTag.lowercased().contains(q)
+                       emp.profileRole.displayName.lowercased().contains(q) ||
+                       (emp.hasAssignedCard && emp.rfidTag.lowercased().contains(q))
             }
     }
 
@@ -104,19 +105,19 @@ struct AdminRosterView: View {
             } label: {
                 actionCardLabel(
                     title: "Bulk Import CSV",
-                    subtitle: "Pre-load names, then assign cards.",
+                    subtitle: "Pre-load names, then assign badges.",
                     icon: "tray.and.arrow.down.fill",
-                    tint: Theme.gold
+                    tint: Theme.goldInk
                 )
             }
             .buttonStyle(.plain)
 
             Button {
-                coordinator.go(to: .scanning(.punch))
+                coordinator.go(to: .badgeStation())
             } label: {
                 actionCardLabel(
-                    title: "Scan to Register",
-                    subtitle: "Tap a new card to start signup.",
+                    title: "Badge Station",
+                    subtitle: pendingBadgeSubtitle,
                     icon: "wave.3.right.circle.fill",
                     tint: Theme.success
                 )
@@ -125,14 +126,14 @@ struct AdminRosterView: View {
 
             if let url = templateURL {
                 ShareLink(item: url, preview: SharePreview(
-                    "Instructor Template",
+                    "Staff Import Template",
                     icon: Image(systemName: "doc.text")
                 )) {
                     actionCardLabel(
                         title: "Download Template",
                         subtitle: "Blank CSV with the right headers.",
                         icon: "doc.text",
-                        tint: Theme.tan
+                        tint: Theme.textMuted
                     )
                 }
                 .buttonStyle(.plain)
@@ -140,137 +141,187 @@ struct AdminRosterView: View {
         }
     }
 
+    private var pendingBadgeSubtitle: String {
+        let n = employees.filter { $0.isActive && $0.isPendingOnboarding }.count
+        return n == 0 ? "Scan, assign, or replace badges." : "\(n) waiting for a badge. Scan to assign."
+    }
+
+    /// One row on iPad (both orientations) so the list starts higher; the
+    /// filter drops below the field only on compact widths.
     private var searchAndFilter: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Theme.textFaint)
-                TextField("Name, email, role, or card", text: $search)
+        let layout = searchOnOneRow
+            ? AnyLayout(HStackLayout(spacing: 12))
+            : AnyLayout(VStackLayout(spacing: 12))
+        return layout {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Theme.textFaint)
+                    .accessibilityHidden(true)
+                TextField("Name, email, job title, or badge", text: $session.rosterSearch)
                     .focused($searchFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .submitLabel(.done)
                     .onSubmit { searchFocused = false }
                     .foregroundStyle(Theme.text)
-                    .tint(Theme.gold)
-                if !search.isEmpty {
-                    Button { search = "" } label: {
+                    .tint(Theme.goldInk)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Search staff")
+                if !session.rosterSearch.isEmpty {
+                    Button { session.rosterSearch = "" } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
                             .foregroundStyle(Theme.textFaint)
+                            .adminHitTarget()
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
                 }
             }
             .font(.system(size: 16, weight: .medium, design: .rounded))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.leading, 16)
+            .padding(.trailing, 4)
+            .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(Theme.surface)
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(searchFocused ? Theme.gold : Theme.surfaceStroke, lineWidth: 1.5)
+                            .stroke(searchFocused ? Theme.goldInk : Theme.surfaceStroke, lineWidth: 1.5)
                     )
             )
 
-            Picker("Status", selection: $filter) {
-                ForEach(StatusFilter.allCases) { Text($0.rawValue).tag($0) }
+            Picker("Status", selection: $session.rosterFilter) {
+                ForEach(RosterStatusFilter.allCases) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
+            .controlSize(.large)
+            .frame(maxWidth: searchOnOneRow ? 300 : .infinity)
+        }
+        // Width only (the keyboard changes height, never width), so the
+        // row can't re-flow while someone is typing.
+        .onGeometryChange(for: Bool.self) { proxy in
+            proxy.size.width >= 640
+        } action: { wide in
+            searchOnOneRow = wide
+        }
+    }
+
+    private var listTitle: String {
+        let n = filtered.count
+        let noun = n == 1 ? "person" : "people"
+        switch session.rosterFilter {
+        case .active:   return "\(n) active \(noun)"
+        case .inactive: return "\(n) inactive \(noun)"
+        case .all:      return "\(n) \(noun)"
         }
     }
 
     private var rosterList: some View {
-        DashboardCard("\(filtered.count) instructor\(filtered.count == 1 ? "" : "s")") {
+        DashboardCard(listTitle) {
             if filtered.isEmpty {
                 emptyState
             } else {
-                LazyVStack(spacing: 8) {
+                LazyVStack(spacing: 4) {
                     ForEach(filtered) { emp in
                         Button {
                             coordinator.go(to: .adminEmployeeDetail(employeeID: emp.id))
                         } label: {
                             employeeRow(emp)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AdminRowButtonStyle())
                     }
                 }
             }
         }
     }
 
+    @ViewBuilder
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "person.crop.circle.badge.questionmark")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(Theme.textFaint)
-            Text(employees.isEmpty ? "No instructors yet." : "No matches.")
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.textMuted)
+        if employees.isEmpty {
+            AdminEmptyState(
+                icon: "person.2.badge.plus",
+                title: "No staff yet",
+                message: "Import a CSV or add people in Badge Station."
+            )
+        } else if !trimmedSearch.isEmpty {
+            AdminEmptyState(
+                icon: "magnifyingglass",
+                title: "No matches for “\(trimmedSearch)”",
+                message: session.rosterFilter == .all ? nil : "Only \(session.rosterFilter.rawValue.lowercased()) staff are shown.",
+                actionTitle: session.rosterFilter == .all ? "Clear search" : "Search everyone",
+                action: {
+                    if session.rosterFilter == .all {
+                        session.rosterSearch = ""
+                    } else {
+                        session.rosterFilter = .all
+                    }
+                }
+            )
+        } else {
+            AdminEmptyState(
+                icon: "person.crop.circle.badge.questionmark",
+                title: session.rosterFilter == .inactive ? "Nobody is inactive" : "Nobody here",
+                message: nil
+            )
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
     }
 
     private func employeeRow(_ employee: Employee) -> some View {
         HStack(spacing: 14) {
             EmployeeAvatar(employee: employee, size: 48)
+                .opacity(employee.isActive ? 1 : 0.55)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(employee.displayName)
                     .font(.system(size: 16, weight: .heavy, design: .rounded))
                     .foregroundStyle(Theme.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Text(subtitle(for: employee))
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(Theme.textMuted)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                HStack(spacing: 8) {
-                    if !employee.role.isEmpty {
-                        Text(employee.role)
-                            .font(.system(size: 11, weight: .heavy, design: .rounded))
-                            .foregroundStyle(Theme.textMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Theme.tan.opacity(0.18)))
-                    }
-                    Text(employee.email)
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(Theme.textMuted)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
+                    .truncationMode(.tail)
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
 
             statusBadge(employee)
 
             Image(systemName: "chevron.right")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(Theme.textFaint)
+                .accessibilityHidden(true)
         }
         .padding(.vertical, 8)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens their profile.")
+    }
+
+    /// "Coordinator · Front desk lead · name@example.com" — classification
+    /// first, then the free-text job title, then email.
+    private func subtitle(for employee: Employee) -> String {
+        var parts = [employee.profileRole.displayName]
+        if !employee.role.isEmpty { parts.append(employee.role) }
+        if !employee.email.isEmpty { parts.append(employee.email) }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
     private func statusBadge(_ employee: Employee) -> some View {
         if !employee.isActive {
-            badge("INACTIVE", tint: Theme.textFaint)
+            AdminStatusBadge(text: "INACTIVE", ink: Theme.textMuted, fill: Theme.textFaint.opacity(0.15))
         } else if employee.isPendingOnboarding {
-            badge("SETUP", tint: Theme.gold)
+            AdminStatusBadge(text: "NO BADGE", ink: Theme.goldInk, fill: Theme.gold.opacity(0.22))
         } else if employee.isCurrentlyClockedIn {
-            badge("IN", tint: Theme.success)
+            AdminStatusBadge(text: "IN", ink: Theme.success, fill: Theme.success.opacity(0.15))
         } else {
-            badge("OUT", tint: Theme.tan)
+            AdminStatusBadge(text: "OUT", ink: Theme.textMuted, fill: Theme.tan.opacity(0.2))
         }
-    }
-
-    private func badge(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .heavy, design: .rounded))
-            .tracking(1.5)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(tint.opacity(0.18)))
-            .foregroundStyle(tint)
     }
 
     private func actionCardLabel(
@@ -309,6 +360,8 @@ struct AdminRosterView: View {
                 )
                 .shadow(color: Theme.tan.opacity(0.12), radius: 10, y: 4)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Roster CSV cache key
@@ -339,7 +392,7 @@ struct AdminRosterView: View {
 
     private func makeTemplateURL() -> URL? {
         let csv = CSVExporter.bulkImportTemplate()
-        return try? CSVExporter.writeToTempFile(csv, fileName: "LSP-Instructor-Template.csv")
+        return try? CSVExporter.writeToTempFile(csv, fileName: "LSP-Staff-Import-Template.csv")
     }
 
     // MARK: - Bulk import
@@ -359,57 +412,94 @@ struct AdminRosterView: View {
         let needsAccess = url.startAccessingSecurityScopedResource()
         defer { if needsAccess { url.stopAccessingSecurityScopedResource() } }
 
+        let result: IngestResult
         do {
             let text = try readCSVText(at: url)
             let rows = try CSVExporter.parseImport(text)
-            let result = ingest(rows: rows)
-
-            if result.created == 0 && result.skipped == 0 {
-                coordinator.showToast("CSV had no valid rows.", style: .warning)
-                Feedback.warning()
-                return
-            }
-
-            var parts: [String] = []
-            if result.created > 0 { parts.append("\(result.created) added") }
-            if result.skipped > 0 { parts.append("\(result.skipped) skipped") }
-            coordinator.showToast(parts.joined(separator: " · "), style: .success)
-            Feedback.success()
-
-            if result.created > 0 {
-                coordinator.go(to: .bulkOnboarding)
-            }
+            result = try ingest(rows: rows)
         } catch {
             Feedback.error()
             coordinator.showToast(error.localizedDescription, style: .error)
+            return
+        }
+
+        if result.created == 0 && result.skipped == 0 {
+            coordinator.showToast("CSV had no valid rows.", style: .warning)
+            Feedback.warning()
+            return
+        }
+
+        var parts: [String] = []
+        if result.created > 0 { parts.append("\(result.created) added") }
+        if result.skipped > 0 { parts.append("\(result.skipped) skipped") }
+        if result.badgesAssigned > 0 {
+            parts.append("\(result.badgesAssigned) badge\(result.badgesAssigned == 1 ? "" : "s") assigned")
+        }
+        if result.badgeConflicts > 0 {
+            parts.append("\(result.badgeConflicts) badge conflict\(result.badgeConflicts == 1 ? "" : "s") left pending")
+        }
+        let style: AppCoordinator.ToastMessage.Style = result.badgeConflicts > 0 ? .warning : .success
+        coordinator.showToast(parts.joined(separator: " · "), style: style, duration: 5)
+        if result.badgeConflicts > 0 { Feedback.warning() } else { Feedback.success() }
+
+        if result.created > 0 {
+            coordinator.go(to: .badgeStation())
         }
     }
 
-    private struct IngestResult { var created = 0; var skipped = 0 }
+    private struct IngestResult {
+        var created = 0
+        var skipped = 0
+        var badgesAssigned = 0
+        var badgeConflicts = 0
+    }
 
-    private func ingest(rows: [CSVExporter.ImportRow]) -> IngestResult {
+    /// Match on email (case-insensitive) and skip anyone already on the
+    /// roster — existing people are never modified by an import. New rows
+    /// honour the optional Classification / Status / RFID columns. A badge
+    /// is only assigned when nobody (including an earlier row in the same
+    /// file) already holds it; otherwise the person is created pending and
+    /// counted as a conflict for Badge Station to sort out.
+    private func ingest(rows: [CSVExporter.ImportRow]) throws -> IngestResult {
         var result = IngestResult()
         var seenEmails: Set<String> = []
 
+        let existing = try modelContext.fetch(FetchDescriptor<Employee>())
+        let existingEmails = Set(existing.map { EmployeeLookup.normalizedEmail($0.email) })
+        var takenTags = Set(existing.map(\.rfidTag))
+
         for row in rows {
-            let email = row.email
+            let email = EmployeeLookup.normalizedEmail(row.email)
             guard !email.isEmpty, !seenEmails.contains(email) else {
                 result.skipped += 1
                 continue
             }
             seenEmails.insert(email)
 
-            if let _ = findEmployee(byEmail: email) {
+            if existingEmails.contains(email) {
                 result.skipped += 1
                 continue
             }
 
+            var tag = Employee.makePendingTag()
+            if let wanted = row.rfidTag {
+                if takenTags.contains(wanted) {
+                    result.badgeConflicts += 1
+                } else {
+                    tag = wanted
+                    takenTags.insert(wanted)
+                    result.badgesAssigned += 1
+                }
+            }
+
             let employee = Employee(
-                rfidTag: Employee.makePendingTag(),
+                rfidTag: tag,
                 firstName: row.firstName,
                 lastName: row.lastName,
                 email: email,
-                photoFileName: ""
+                photoFileName: "",
+                isActive: row.isActive ?? true,
+                profileRole: row.classification ?? .instructor
             )
             modelContext.insert(employee)
             employee.markDirty()
@@ -417,8 +507,14 @@ struct AdminRosterView: View {
         }
 
         if result.created > 0 {
-            do { try modelContext.save() }
-            catch { coordinator.showToast("Save failed: \(error.localizedDescription)", style: .error) }
+            do {
+                try modelContext.save()
+            } catch {
+                // Nothing from this file was persisted; don't leave the
+                // half-inserted rows sitting in the context.
+                modelContext.rollback()
+                throw error
+            }
         }
         return result
     }
@@ -437,17 +533,7 @@ struct AdminRosterView: View {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private func findEmployee(byEmail email: String) -> Employee? {
-        var descriptor = FetchDescriptor<Employee>(
-            predicate: #Predicate { $0.email == email }
-        )
-        descriptor.fetchLimit = 1
-        return (try? modelContext.fetch(descriptor))?.first
-    }
-
     private func timestamp() -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd-HHmmss"
-        return f.string(from: Date())
+        AdminDateFormat.fileStamp.string(from: Date())
     }
 }

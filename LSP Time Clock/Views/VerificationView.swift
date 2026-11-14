@@ -1,11 +1,21 @@
 import SwiftUI
 import SwiftData
 
+/// "Is this you?" — identity, the questions for this punch, and Confirm.
+///
+/// Layout by `LayoutMode`:
+/// * landscape – identity (photo, greeting, name, status) on the left;
+///   announcements and questions scroll on the right above a pinned footer,
+///   so Confirm is always visible without scrolling.
+/// * portrait / compact – one scrolling column above the same pinned footer.
+///
+/// Every answer lives in this view's own `@State`, above the layout switch,
+/// so rotating never loses a choice.
 struct VerificationView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(SyncEngine.self) private var syncEngine
     @Environment(\.modelContext) private var modelContext
-    @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.kioskTheme) private var theme
 
     /// Cached studio announcements. The whole table is a handful of rows,
     /// so it's cheaper to fetch them all and filter in Swift than to build
@@ -17,6 +27,8 @@ struct VerificationView: View {
     let missedPunchFrom: Date?
 
     @State private var employee: Employee?
+    /// Decoded once, off the main thread, at a size fit for the screen.
+    @State private var photo: UIImage?
 
     // Clock-in inputs. `selectedShiftRole` is nil only while a "both"
     // profile is picking which side they are working today; profiles that
@@ -30,7 +42,8 @@ struct VerificationView: View {
     @State private var openLog: PunchLog?
     @State private var classSurvey: [Bool?] = []
 
-    private var isCompact: Bool { hSizeClass == .compact }
+    /// Guards against a double tap on Confirm writing two punches.
+    @State private var isSaving = false
 
     /// Treat a missed punch as a brand-new clock-in: the prior shift is
     /// going to be force-closed in `confirm()`, and the kiosk should ask
@@ -43,7 +56,7 @@ struct VerificationView: View {
 
     private var action: String {
         guard employee != nil else { return "…" }
-        return isClockIn ? "Clock In" : "Clock Out"
+        return isClockIn ? "clock in" : "clock out"
     }
 
     /// Effective role for the screen. During clock-in this is whatever the
@@ -85,132 +98,96 @@ struct VerificationView: View {
     /// unticking it mid-flow reads as the kiosk being broken.
     @State private var hasTickedAcknowledgement = false
 
-    private var canConfirm: Bool {
+    /// Why Confirm is disabled, in plain words; nil when it's enabled.
+    private var confirmBlocker: String? {
         // A fresh announcement locks the punch behind its checkbox.
         if !messagesToAcknowledge.isEmpty && !hasTickedAcknowledgement {
-            return false
+            return messagesToAcknowledge.count > 1
+                ? "Tick the box to confirm you've read the announcements."
+                : "Tick the box to confirm you've read the announcement."
         }
         if isClockIn {
             // "Both" employees must pick a side before confirming. The
             // scheduled-classes picker has a default of 1, which is a
             // valid answer, so it never blocks confirmation.
-            return selectedShiftRole != nil
+            return selectedShiftRole == nil ? "Choose Instructor or Coordinator to continue." : nil
         }
         // Clock-out: instructor shifts with scheduled classes need every
         // survey question answered before payroll can be computed.
-        if effectiveShiftRole == .instructor && !classSurvey.isEmpty {
-            return classSurvey.allSatisfy { $0 != nil }
+        if effectiveShiftRole == .instructor && !classSurvey.isEmpty && !classSurvey.allSatisfy({ $0 != nil }) {
+            return classSurvey.count == 1
+                ? "Answer Yes or No about your class to continue."
+                : "Answer Yes or No for each class to continue."
         }
-        return true
+        return nil
     }
 
+    private var canConfirm: Bool { confirmBlocker == nil }
+
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let photoSize: CGFloat = isCompact ? min(160, w * 0.42) : 220
-            let nameSize: CGFloat = isCompact ? 28 : 40
-            let statusSize: CGFloat = isCompact ? 14 : 17
-            let confirmTextSize: CGFloat = isCompact ? 17 : 22
-            let confirmIconSize: CGFloat = isCompact ? 22 : 28
-            let hPad: CGFloat = isCompact ? 24 : 48
+        ZStack {
+            KioskBackground()
 
-            ZStack {
-                Theme.backgroundGradient.ignoresSafeArea()
-
-                if let employee {
-                    ScrollView {
-                        VStack(spacing: isCompact ? 18 : 24) {
-                            photo(for: employee, size: photoSize)
-
-                            VStack(spacing: 8) {
-                                Text(employee.fullName)
-                                    .font(.system(size: nameSize, weight: .black, design: .rounded))
-                                    .foregroundStyle(Theme.text)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.5)
-                                Text(statusLine(for: employee))
-                                    .font(.system(size: statusSize, weight: .medium, design: .rounded))
-                                    .foregroundStyle(Theme.textMuted)
-                                    .multilineTextAlignment(.center)
-                                    .minimumScaleFactor(0.7)
+            if let employee {
+                LayoutModeReader { mode, size in
+                    switch mode {
+                    case .landscape:
+                        HStack(spacing: 0) {
+                            ScrollView {
+                                identity(for: employee, mode: mode)
+                                    .padding(.horizontal, 40)
+                                    .padding(.vertical, 32)
+                                    .frame(minHeight: size.height)
                             }
-                            .padding(.horizontal, hPad)
+                            .scrollBounceBehavior(.basedOnSize)
+                            .frame(width: size.width * 0.4)
 
-                            if let missed = missedPunchFrom {
-                                missedPunchAlert(date: missed)
-                            }
+                            Rectangle()
+                                .fill(theme.palette.surfaceStroke)
+                                .frame(width: 1)
+                                .padding(.vertical, 40)
 
-                            // Studio announcements sit above the questions:
-                            // they're context the employee may need *before*
-                            // answering (e.g. "3rd class is cancelled today").
-                            ForEach(applicableMessages) { message in
-                                AnnouncementCard(message: message)
-                            }
-
-                            // Fresh announcements must be explicitly ticked
-                            // off before the punch can be confirmed. Already-
-                            // acknowledged ones render above purely as
-                            // reference and never gate again.
-                            if !messagesToAcknowledge.isEmpty {
-                                acknowledgementRow
-                            }
-
-                            // Conditional question cards (clock-in side).
-                            if isClockIn {
-                                if employee.profileRole == .both {
-                                    shiftRoleChooser
+                            VStack(spacing: 0) {
+                                ScrollView {
+                                    questions(for: employee, mode: mode)
+                                        .padding(.horizontal, 40)
+                                        .padding(.vertical, 32)
+                                        .frame(maxWidth: .infinity)
                                 }
-                                if effectiveShiftRole == .instructor {
-                                    scheduledClassesPicker
-                                }
+                                .scrollBounceBehavior(.basedOnSize)
+                                footer(mode: mode)
                             }
-
-                            // Conditional survey card (clock-out side).
-                            if !isClockIn,
-                               effectiveShiftRole == .instructor,
-                               !classSurvey.isEmpty {
-                                classSurveyCard
-                            }
-
-                            VStack(spacing: 14) {
-                                Button(action: confirm) {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: confirmIconSize, weight: .bold))
-                                        Text("Confirm — \(action)")
-                                            .font(.system(size: confirmTextSize, weight: .bold, design: .rounded))
-                                            .tracking(1)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.6)
-                                    }
-                                }
-                                .buttonStyle(PrimaryButtonStyle())
-                                .frame(maxWidth: 540)
-                                .disabled(!canConfirm)
-                                .opacity(canConfirm ? 1 : 0.5)
-
-                                Button(role: .cancel) {
-                                    coordinator.goHome()
-                                } label: {
-                                    Text(isCompact ? "Not me — Cancel" : "That's not me — Cancel")
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.7)
-                                }
-                                .buttonStyle(SecondaryButtonStyle())
-                                .frame(maxWidth: 540)
-                            }
+                            .frame(maxWidth: .infinity)
                         }
-                        .padding(.horizontal, hPad)
-                        .padding(.vertical, isCompact ? 16 : 24)
-                        .frame(maxWidth: .infinity)
+                    case .portrait, .compact:
+                        VStack(spacing: 0) {
+                            ScrollView {
+                                VStack(spacing: mode == .compact ? 18 : 26) {
+                                    identity(for: employee, mode: mode)
+                                    questions(for: employee, mode: mode)
+                                }
+                                .padding(.horizontal, mode == .compact ? 20 : 48)
+                                .padding(.vertical, mode == .compact ? 16 : 32)
+                                // Short content (no questions) sits centred in
+                                // the space above the footer rather than
+                                // hugging the top.
+                                .frame(maxWidth: .infinity, minHeight: max(0, size.height - 230))
+                            }
+                            .scrollBounceBehavior(.basedOnSize)
+                            footer(mode: mode)
+                        }
                     }
-                } else {
-                    ProgressView().tint(Theme.text)
                 }
+            } else {
+                ProgressView().tint(theme.palette.text)
             }
-            .onTapGesture { coordinator.userActivity() }
         }
+        .simultaneousGesture(TapGesture().onEnded { coordinator.userActivity() })
         .onAppear(perform: loadEmployee)
+        .task(id: employee?.photoFileName) {
+            guard let name = employee?.photoFileName, !name.isEmpty else { return }
+            photo = await PhotoStorage.loadThumbnail(fileName: name, maxPixel: 600)
+        }
         // Suspend the kiosk auto-reset exactly while an unacknowledged
         // announcement is on screen; `messagesToAcknowledge` can change
         // mid-screen when a "both" employee's role pick reveals a
@@ -223,254 +200,372 @@ struct VerificationView: View {
         }
     }
 
-    // MARK: - Pieces
+    // MARK: - Identity
 
-    private func photo(for employee: Employee, size: CGFloat) -> some View {
-        ZStack {
+    private func identity(for employee: Employee, mode: LayoutMode) -> some View {
+        let compact = mode == .compact
+        let photoSize: CGFloat = compact ? 140 : (mode == .landscape ? 200 : 210)
+        let nameSize: CGFloat = compact ? 30 : (mode == .landscape ? 40 : 44)
+        let p = theme.palette
+
+        return VStack(spacing: compact ? 14 : 20) {
+            photoView(size: photoSize)
+
+            VStack(spacing: 8) {
+                Text(greeting(for: employee))
+                    .font(theme.type.title(compact ? 17 : 21))
+                    .foregroundStyle(p.accentText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+
+                // Up to two lines: long, double-barrelled names wrap
+                // rather than shrinking to nothing.
+                Text(employee.fullName)
+                    .font(theme.type.display(nameSize))
+                    .tracking(theme.type.displayTracking(nameSize))
+                    .foregroundStyle(p.text)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text(statusLine(for: employee))
+                    .font(theme.type.body(compact ? 15 : 18))
+                    .foregroundStyle(p.textMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let missed = missedPunchFrom {
+                missedPunchAlert(date: missed, compact: compact)
+            }
+        }
+        .frame(maxWidth: 560)
+    }
+
+    private func photoView(size: CGFloat) -> some View {
+        let p = theme.palette
+        return ZStack {
             Circle()
-                .fill(Theme.brandGradient)
+                .fill(p.primaryFill)
                 .frame(width: size + 14, height: size + 14)
-                .shadow(color: Theme.gold.opacity(0.4), radius: 24, y: 10)
 
-            if let img = PhotoStorage.load(fileName: employee.photoFileName) {
-                Image(uiImage: img)
+            if let photo {
+                Image(uiImage: photo)
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(Circle())
             } else {
                 Circle()
-                    .fill(Theme.surface)
+                    .fill(p.surface)
                     .frame(width: size, height: size)
                     .overlay(
                         Image(systemName: "person.fill")
                             .font(.system(size: size * 0.42))
-                            .foregroundStyle(Theme.textFaint)
+                            .foregroundStyle(p.textFaint)
                     )
             }
         }
+        .accessibilityHidden(true)
     }
 
-    /// Tappable checkbox row gating the punch behind the announcement(s).
-    /// A big hit target, kiosk-style — the whole row toggles.
+    // MARK: - Questions
+
+    @ViewBuilder
+    private func questions(for employee: Employee, mode: LayoutMode) -> some View {
+        let compact = mode == .compact
+        VStack(spacing: compact ? 16 : 22) {
+            // Studio announcements sit above the questions: they're context
+            // the employee may need *before* answering (e.g. "3rd class is
+            // cancelled today").
+            ForEach(applicableMessages) { message in
+                AnnouncementCard(message: message)
+            }
+
+            // Fresh announcements must be explicitly ticked off before the
+            // punch can be confirmed. Already-acknowledged ones render
+            // above purely as reference and never gate again.
+            if !messagesToAcknowledge.isEmpty {
+                acknowledgementRow
+            }
+
+            // Conditional question cards (clock-in side).
+            if isClockIn {
+                if employee.profileRole == .both {
+                    shiftRoleChooser(compact: compact)
+                }
+                if effectiveShiftRole == .instructor {
+                    scheduledClassesPicker(compact: compact)
+                }
+            }
+
+            // Conditional survey card (clock-out side).
+            if !isClockIn,
+               effectiveShiftRole == .instructor,
+               !classSurvey.isEmpty {
+                classSurveyCard(compact: compact)
+            }
+        }
+        .frame(maxWidth: 560)
+    }
+
+    /// Checkbox row gating the punch behind the announcement(s). The whole
+    /// card is the hit target, kiosk-style.
     private var acknowledgementRow: some View {
-        Button {
+        let p = theme.palette
+        let label = messagesToAcknowledge.count > 1
+            ? "I've read and acknowledge the announcements above"
+            : "I've read and acknowledge the announcement above"
+        return Button {
+            Feedback.tap()
             hasTickedAcknowledgement.toggle()
             coordinator.userActivity()
         } label: {
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: 16) {
                 Image(systemName: hasTickedAcknowledgement ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(hasTickedAcknowledgement ? Theme.gold : Theme.textFaint)
-                Text(messagesToAcknowledge.count > 1
-                     ? "I've read and acknowledge the announcements above"
-                     : "I've read and acknowledge the announcement above")
-                    .font(.system(size: 17, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.text)
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(hasTickedAcknowledgement ? p.checkOn : p.checkOff)
+                    .accessibilityHidden(true)
+                Text(label)
+                    .font(theme.type.body(18, weight: .semibold))
+                    .foregroundStyle(p.text)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card()
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .card()
-        .frame(maxWidth: 540)
-        .accessibilityAddTraits(hasTickedAcknowledgement ? [.isSelected] : [])
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(hasTickedAcknowledgement ? [.isToggle, .isSelected] : [.isToggle])
+        .accessibilityValue(hasTickedAcknowledgement ? "Checked" : "Not checked")
     }
 
-    private var shiftRoleChooser: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Are you clocking in as an Instructor or a Coordinator for this shift?")
-                .font(.system(size: isCompact ? 16 : 18, weight: .heavy, design: .rounded))
-                .foregroundStyle(Theme.text)
-                .multilineTextAlignment(.leading)
+    private func questionTitle(_ text: String, compact: Bool) -> some View {
+        Text(text)
+            .font(theme.type.title(compact ? 17 : 19))
+            .foregroundStyle(theme.palette.text)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
+    private func shiftRoleChooser(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            questionTitle("Are you working as an instructor or a coordinator this shift?", compact: compact)
             HStack(spacing: 12) {
                 roleButton(role: .instructor)
                 roleButton(role: .coordinator)
             }
         }
         .card()
-        .frame(maxWidth: 540)
     }
 
     private func roleButton(role: ShiftRole) -> some View {
-        let isSelected = selectedShiftRole == role
-        return Button {
+        ChoiceChip(
+            label: role.displayName,
+            systemImage: role == .instructor ? "figure.yoga" : "person.2.badge.gearshape",
+            isSelected: selectedShiftRole == role,
+            minHeight: 88
+        ) {
             Feedback.tap()
             selectedShiftRole = role
             // Coordinator shifts never ask the classes question, so reset
             // any half-completed selection if the user flips back and forth.
-            if role == .coordinator {
-                scheduledClasses = 0
-            } else {
-                scheduledClasses = 1
-            }
+            scheduledClasses = role == .coordinator ? 0 : 1
             coordinator.userActivity()
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: role == .instructor ? "figure.yoga" : "person.2.badge.gearshape")
-                    .font(.system(size: 28, weight: .bold))
-                Text(role.displayName)
-                    .font(.system(size: 16, weight: .heavy, design: .rounded))
-            }
-            .foregroundStyle(isSelected ? Theme.text : Theme.textMuted)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 18)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(isSelected ? AnyShapeStyle(Theme.brandGradient) : AnyShapeStyle(Theme.surface))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(isSelected ? Color.clear : Theme.surfaceStroke, lineWidth: 1.5)
-                    )
-            )
         }
     }
 
-    private var scheduledClassesPicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("How many classes are you scheduled to teach today?")
-                .font(.system(size: isCompact ? 16 : 18, weight: .heavy, design: .rounded))
-                .foregroundStyle(Theme.text)
-                .multilineTextAlignment(.leading)
-
-            Picker("Scheduled classes", selection: $scheduledClasses) {
-                ForEach(1...3, id: \.self) { n in
-                    Text("\(n)").tag(n)
-                }
-            }
-            .pickerStyle(.segmented)
-        }
-        .card()
-        .frame(maxWidth: 540)
-    }
-
-    private var classSurveyCard: some View {
+    private func scheduledClassesPicker(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(classSurvey.count == 1
-                 ? "Did you teach your scheduled class?"
-                 : "Did you teach each of your scheduled classes?")
-                .font(.system(size: isCompact ? 16 : 18, weight: .heavy, design: .rounded))
-                .foregroundStyle(Theme.text)
-
-            Text("If a class had no students, count it as **not taught**.")
-                .font(.system(size: isCompact ? 12 : 14, weight: .medium, design: .rounded))
-                .foregroundStyle(Theme.textMuted)
-
-            VStack(spacing: 10) {
-                ForEach(classSurvey.indices, id: \.self) { idx in
-                    surveyRow(index: idx)
+            questionTitle("How many classes are you scheduled to teach today?", compact: compact)
+            HStack(spacing: 12) {
+                ForEach(1...3, id: \.self) { n in
+                    ChoiceChip(
+                        label: "\(n)",
+                        isSelected: scheduledClasses == n,
+                        minHeight: 60,
+                        accessibilityHint: n == 1 ? "1 class" : "\(n) classes"
+                    ) {
+                        Feedback.tap()
+                        scheduledClasses = n
+                        coordinator.userActivity()
+                    }
                 }
             }
         }
         .card()
-        .frame(maxWidth: 540)
     }
 
-    private func surveyRow(index: Int) -> some View {
+    private func classSurveyCard(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            questionTitle(classSurvey.count == 1
+                 ? "Did you teach your scheduled class?"
+                 : "Did you teach each of your scheduled classes?", compact: compact)
+
+            Text("If a class had no students, count it as \(Text("not taught").fontWeight(.heavy)).")
+                .font(theme.type.body(compact ? 13 : 15))
+                .foregroundStyle(theme.palette.textMuted)
+
+            VStack(spacing: 12) {
+                ForEach(classSurvey.indices, id: \.self) { idx in
+                    surveyRow(index: idx, compact: compact)
+                }
+            }
+        }
+        .card()
+    }
+
+    private func surveyRow(index: Int, compact: Bool) -> some View {
         let label: String = classSurvey.count == 1
-            ? "Did you teach your scheduled class?"
-            : "Did you teach your \(ordinal(index + 1)) class?"
+            ? "Your class"
+            : "\(KioskFormatters.ordinal(index + 1)) class"
         let answer = classSurvey[index]
 
         return HStack(spacing: 12) {
             Text(label)
-                .font(.system(size: isCompact ? 14 : 16, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.text)
+                .font(theme.type.body(compact ? 15 : 17, weight: .semibold))
+                .foregroundStyle(theme.palette.text)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(true)
 
-            HStack(spacing: 8) {
-                surveyChoice(label: "Yes", isOn: answer == true) {
-                    classSurvey[index] = true
-                }
-                surveyChoice(label: "No", isOn: answer == false) {
-                    classSurvey[index] = false
-                }
-            }
-        }
-    }
-
-    private func surveyChoice(label: String, isOn: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            Feedback.tap()
-            action()
-            coordinator.userActivity()
-        } label: {
-            Text(label)
-                .font(.system(size: 15, weight: .heavy, design: .rounded))
-                .foregroundStyle(isOn ? Theme.text : Theme.textMuted)
-                .frame(minWidth: 64)
-                .padding(.vertical, 10)
-                .padding(.horizontal, 14)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(isOn ? AnyShapeStyle(Theme.brandGradient) : AnyShapeStyle(Theme.surface))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(isOn ? Color.clear : Theme.surfaceStroke, lineWidth: 1.5)
-                        )
-                )
-        }
-    }
-
-    private func ordinal(_ n: Int) -> String {
-        let f = NumberFormatter()
-        f.numberStyle = .ordinal
-        return f.string(from: NSNumber(value: n)) ?? "\(n)"
-    }
-
-    private func statusLine(for employee: Employee) -> String {
-        if missedPunchFrom != nil { return "Missed punch detected — see below." }
-        if employee.isCurrentlyClockedIn {
-            if let openLog = employee.punchLogs
-                .filter({ $0.isOpen })
-                .sorted(by: { $0.clockInTime > $1.clockInTime })
-                .first {
-                let opened = "Clocked in since \(timeString(openLog.clockInTime))"
-                return "\(opened) · \(openLog.shiftRole.displayName)"
-            }
-            return "Currently clocked in"
-        }
-        return "Tap to clock in"
-    }
-
-    private func missedPunchAlert(date: Date) -> some View {
-        VStack(spacing: 8) {
             HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                Text("Missed Clock-Out")
-                    .font(.system(size: isCompact ? 14 : 16, weight: .heavy, design: .rounded))
-                    .tracking(2)
+                ChoiceChip(label: "Yes", isSelected: answer == true, accessibilityHint: "Taught: \(label)") {
+                    answerSurvey(index, true)
+                }
+                .frame(width: compact ? 80 : 104)
+                ChoiceChip(label: "No", isSelected: answer == false, accessibilityHint: "Not taught: \(label)") {
+                    answerSurvey(index, false)
+                }
+                .frame(width: compact ? 80 : 104)
             }
-            .foregroundStyle(Theme.text)
-
-            Text("You did not clock out of your last shift (started \(fullDateString(date))). Please see an admin. That shift will be closed now and a new clock-in will begin.")
-                .font(.system(size: isCompact ? 12 : 14, weight: .medium, design: .rounded))
-                .multilineTextAlignment(.center)
-                .foregroundStyle(Theme.text.opacity(0.85))
         }
-        .padding(isCompact ? 14 : 18)
+    }
+
+    private func answerSurvey(_ index: Int, _ value: Bool) {
+        Feedback.tap()
+        classSurvey[index] = value
+        coordinator.userActivity()
+    }
+
+    // MARK: - Footer
+
+    /// Pinned below the scrolling content so Confirm is always on screen.
+    private func footer(mode: LayoutMode) -> some View {
+        let compact = mode == .compact
+        let p = theme.palette
+        return VStack(spacing: 12) {
+            if let blocker = confirmBlocker, employee != nil {
+                Label(blocker, systemImage: "info.circle")
+                    .font(theme.type.body(compact ? 14 : 16, weight: .semibold))
+                    .foregroundStyle(p.textMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            }
+
+            let confirm = Button(action: confirm) {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: compact ? 22 : 26, weight: .bold))
+                        .accessibilityHidden(true)
+                    Text("Confirm \(action)")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .disabled(!canConfirm || isSaving)
+            .accessibilityHint(confirmBlocker ?? "")
+
+            let cancel = Button(role: .cancel) {
+                coordinator.goHome()
+            } label: {
+                Text("That's not me")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .accessibilityHint("Cancels without recording a punch")
+
+            if mode == .landscape {
+                HStack(spacing: 14) {
+                    cancel.frame(maxWidth: 220)
+                    confirm
+                }
+            } else {
+                VStack(spacing: 12) {
+                    confirm
+                    cancel
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: confirmBlocker)
         .frame(maxWidth: 560)
+        .padding(.horizontal, compact ? 20 : 40)
+        .padding(.top, 16)
+        .padding(.bottom, compact ? 12 : 28)
+        .frame(maxWidth: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Theme.gold)
-                .shadow(color: Theme.gold.opacity(0.4), radius: 18, y: 6)
+            Rectangle()
+                .fill(p.background)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(p.surfaceStroke).frame(height: 1)
+                }
+                .ignoresSafeArea(edges: .bottom)
         )
     }
 
-    private func timeString(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "h:mm a"
-        return f.string(from: date)
+    // MARK: - Copy
+
+    private func firstName(_ employee: Employee) -> String {
+        let first = employee.firstName.trimmingCharacters(in: .whitespaces)
+        return first.isEmpty ? employee.displayName : first
     }
 
-    private func fullDateString(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f.string(from: date)
+    private func greeting(for employee: Employee) -> String {
+        isClockIn ? "Hi \(firstName(employee))" : "See you soon, \(firstName(employee))"
+    }
+
+    private func statusLine(for employee: Employee) -> String {
+        if missedPunchFrom != nil { return "You missed a clock-out. Details below." }
+        if !isClockIn, let openLog {
+            return "Clocked in since \(KioskFormatters.shortTime.string(from: openLog.clockInTime)) as \(openLog.shiftRole.displayName.lowercased())"
+        }
+        if !isClockIn { return "Currently clocked in" }
+        switch employee.profileRole {
+        case .instructor: return "Ready to clock in as instructor"
+        case .coordinator: return "Ready to clock in as coordinator"
+        case .both: return "Ready to clock in"
+        }
+    }
+
+    private func missedPunchAlert(date: Date, compact: Bool) -> some View {
+        let p = theme.palette
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .accessibilityHidden(true)
+                Text("Missed clock-out")
+                    .font(theme.type.title(compact ? 15 : 17))
+            }
+            Text("You didn't clock out of your last shift (started \(KioskFormatters.mediumDateTime.string(from: date))). That shift will be closed now and a new clock-in will begin. Please let an admin know.")
+                .font(theme.type.body(compact ? 13 : 15))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(p.onWarning)
+        .padding(compact ? 14 : 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(p.warningFill)
+        )
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Data
@@ -494,8 +589,6 @@ struct VerificationView: View {
         )
 
         // Pre-fill the inputs based on what side of the punch we're on.
-        // Doing this in `onAppear` (vs. computed property) keeps the
-        // segmented controls bindable directly to @State.
         if isClockIn {
             // Profiles with only one possible role get the answer pre-filled
             // so the picker is auto-skipped; "both" stays nil until the
@@ -578,9 +671,33 @@ struct VerificationView: View {
         }
     }
 
+    /// Saves the punch and only then shows success. If the store refuses
+    /// the write, everything this confirm changed is rolled back, the
+    /// person stays on this screen with their answers intact, and they are
+    /// told plainly that the punch was not recorded.
+    private func commit(didClockIn: Bool, then success: AppMode) {
+        do {
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            isSaving = false
+            Feedback.error()
+            coordinator.showToast(
+                "Your punch wasn't saved. Please try again, or let a coordinator know.",
+                style: .error,
+                duration: 6
+            )
+            return
+        }
+        if didClockIn { Feedback.clockedIn() } else { Feedback.clockedOut() }
+        syncEngine.syncAfterPunch()
+        coordinator.go(to: success)
+    }
+
     private func confirm() {
         guard let employee else { return }
-        guard canConfirm else { return }
+        guard canConfirm, !isSaving else { return }
+        isSaving = true
         coordinator.userActivity()
 
         // Snapshot before any state changes — after the punch commits the
@@ -623,10 +740,7 @@ struct VerificationView: View {
             // whatever the portal edited in the meantime.
             employee.isCurrentlyClockedIn = true
             recordReceipts(for: employee, shown: shownMessages, punchID: newLog.id, acknowledging: acknowledging)
-            try? modelContext.save()
-            Feedback.success()
-            syncEngine.syncAfterPunch()
-            coordinator.go(to: .punchSuccess(
+            commit(didClockIn: true, then: .punchSuccess(
                 name: employee.fullName,
                 didClockIn: true,
                 employeeID: employee.id,
@@ -659,10 +773,7 @@ struct VerificationView: View {
             // Local flag only — see the clock-in path above.
             employee.isCurrentlyClockedIn = false
             recordReceipts(for: employee, shown: shownMessages, punchID: closedPunchID, acknowledging: acknowledging)
-            try? modelContext.save()
-            Feedback.success()
-            syncEngine.syncAfterPunch()
-            coordinator.go(to: .punchSuccess(
+            commit(didClockIn: false, then: .punchSuccess(
                 name: employee.fullName,
                 didClockIn: false,
                 employeeID: employee.id,
@@ -682,10 +793,7 @@ struct VerificationView: View {
             // Local flag only — see the missed-punch path above.
             employee.isCurrentlyClockedIn = true
             recordReceipts(for: employee, shown: shownMessages, punchID: log.id, acknowledging: acknowledging)
-            try? modelContext.save()
-            Feedback.success()
-            syncEngine.syncAfterPunch()
-            coordinator.go(to: .punchSuccess(
+            commit(didClockIn: true, then: .punchSuccess(
                 name: employee.fullName,
                 didClockIn: true,
                 employeeID: employee.id,
@@ -703,32 +811,35 @@ struct VerificationView: View {
 /// can never drift into looking like different kinds of notice.
 struct AnnouncementCard: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.kioskTheme) private var theme
 
     let message: KioskMessage
 
     private var isCompact: Bool { hSizeClass == .compact }
 
     var body: some View {
+        let p = theme.palette
         HStack(alignment: .top, spacing: 12) {
             RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .fill(Theme.brandGradient)
+                .fill(p.primaryFill)
                 .frame(width: 5)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "megaphone.fill")
                         .font(.system(size: isCompact ? 14 : 16, weight: .bold))
-                        .foregroundStyle(Theme.gold)
-                    Text(message.title.isEmpty ? "Studio Announcement" : message.title)
-                        .font(.system(size: isCompact ? 15 : 17, weight: .heavy, design: .rounded))
-                        .foregroundStyle(Theme.text)
+                        .foregroundStyle(p.accentText)
+                        .accessibilityHidden(true)
+                    Text(message.title.isEmpty ? "Studio announcement" : message.title)
+                        .font(theme.type.title(isCompact ? 15 : 18))
+                        .foregroundStyle(p.text)
                         .multilineTextAlignment(.leading)
                 }
 
                 if !message.body.isEmpty {
                     Text(message.body)
-                        .font(.system(size: isCompact ? 13 : 15, weight: .medium, design: .rounded))
-                        .foregroundStyle(Theme.textMuted)
+                        .font(theme.type.body(isCompact ? 14 : 16))
+                        .foregroundStyle(p.textMuted)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -736,8 +847,14 @@ struct AnnouncementCard: View {
 
             Spacer(minLength: 0)
         }
+        // The accent bar is a height-greedy shape; without this the card
+        // stretches to fill whatever height its container offers (it left a
+        // large blank area under short announcements in portrait). Hugging
+        // the text keeps the bar exactly as tall as the copy.
+        .fixedSize(horizontal: false, vertical: true)
         .card()
-        .frame(maxWidth: 540)
+        .frame(maxWidth: 560)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -745,7 +862,8 @@ struct PunchSuccessView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(SyncEngine.self) private var syncEngine
     @Environment(\.modelContext) private var modelContext
-    @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.kioskTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// How long the kiosk waits before resetting itself when there is
     /// nothing to acknowledge — just long enough to read your own name.
@@ -767,6 +885,10 @@ struct PunchSuccessView: View {
 
     @State private var show = false
 
+    /// First name and shift role for the message, looked up once.
+    @State private var firstName: String?
+    @State private var shiftRole: ShiftRole?
+
     /// Announcements shown on this punch that this employee has never
     /// acknowledged, with the matching receipts to stamp on "Got it".
     /// Snapshotted once in `onAppear` — the punch is already committed, so
@@ -778,91 +900,146 @@ struct PunchSuccessView: View {
     /// can't leave an older timer alive to reset the kiosk out from under it.
     @State private var dismissTask: Task<Void, Never>?
 
-    private var isCompact: Bool { hSizeClass == .compact }
-
     private var needsAcknowledgement: Bool { !pendingMessages.isEmpty }
 
+    private var displayFirstName: String {
+        if let firstName, !firstName.isEmpty { return firstName }
+        return name.split(separator: " ").first.map(String.init) ?? name
+    }
+
+    private var title: String { didClockIn ? "Clocked in" : "Clocked out" }
+
+    /// Role-aware: coordinators aren't told to have a great class.
+    private var message: String {
+        let who = displayFirstName
+        switch (didClockIn, shiftRole) {
+        case (true, .coordinator?): return "Have a great shift, \(who)."
+        case (true, _): return "Have a great class, \(who)."
+        case (false, .coordinator?): return "Thanks for your shift, \(who)."
+        case (false, _): return "Thanks for teaching, \(who)."
+        }
+    }
+
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let circleSize: CGFloat = isCompact ? min(180, w * 0.5) : 220
-            let iconSize: CGFloat = circleSize * 0.5
-            let titleSize: CGFloat = isCompact ? 36 : 48
-            let messageSize: CGFloat = isCompact ? 17 : 20
+        ZStack {
+            KioskBackground()
 
-            ZStack {
-                Theme.backgroundGradient.ignoresSafeArea()
-
-                let content = VStack(spacing: isCompact ? 24 : 32) {
-                    ZStack {
-                        Circle()
-                            .fill(Theme.brandGradient)
-                            .frame(width: circleSize, height: circleSize)
-                            .shadow(color: Theme.gold.opacity(0.5), radius: 30, y: 12)
-                            .scaleEffect(show ? 1 : 0.5)
-                            .opacity(show ? 1 : 0)
-                        Image(systemName: didClockIn ? "checkmark" : "hand.wave.fill")
-                            .font(.system(size: iconSize, weight: .black))
-                            .foregroundStyle(Theme.text)
-                            .scaleEffect(show ? 1 : 0.2)
-                            .opacity(show ? 1 : 0)
-                    }
-                    .animation(.spring(response: 0.55, dampingFraction: 0.6), value: show)
-
-                    VStack(spacing: 6) {
-                        Text(didClockIn ? "Clocked In" : "Clocked Out")
-                            .font(.system(size: titleSize, weight: .black, design: .rounded))
-                            .foregroundStyle(Theme.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.6)
-                        Text(didClockIn ? "Have a great class, \(name)!" : "Thanks for teaching, \(name)!")
-                            .font(.system(size: messageSize, weight: .medium, design: .rounded))
-                            .foregroundStyle(Theme.textMuted)
-                            .multilineTextAlignment(.center)
-                            .minimumScaleFactor(0.7)
-                    }
-
-                    // The punch itself is already committed — these cards are
-                    // the only reason the screen is still up.
-                    ForEach(pendingMessages) { message in
-                        AnnouncementCard(message: message)
-                    }
-
-                    if needsAcknowledgement {
-                        Button(action: acknowledge) {
-                            Text("Got it")
-                                .font(.system(size: isCompact ? 18 : 22, weight: .bold, design: .rounded))
-                                .tracking(1)
+            LayoutModeReader { mode, size in
+                let compact = mode == .compact
+                switch mode {
+                case .landscape:
+                    HStack(spacing: 56) {
+                        badge(size: min(240, size.height * 0.34))
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 24) {
+                                titleBlock(alignment: .leading, compact: false)
+                                acknowledgementContent
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 40)
+                            .frame(minHeight: size.height, alignment: needsAcknowledgement ? .top : .center)
                         }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .frame(maxWidth: 540)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(maxWidth: 560)
                     }
-                }
-                .padding(.horizontal, isCompact ? 24 : 32)
-                .frame(maxWidth: .infinity)
-
-                // A long announcement on a compact device can outgrow the
-                // screen, so the gated state scrolls; the plain success
-                // state keeps its centred, non-scrolling layout.
-                if needsAcknowledgement {
+                    .padding(.horizontal, 64)
+                    .frame(width: size.width, height: size.height)
+                case .portrait, .compact:
                     ScrollView {
-                        content.padding(.vertical, isCompact ? 24 : 32)
+                        VStack(spacing: compact ? 24 : 32) {
+                            badge(size: compact ? min(180, size.width * 0.5) : 220)
+                            titleBlock(alignment: .center, compact: compact)
+                            acknowledgementContent
+                        }
+                        .padding(.horizontal, compact ? 24 : 48)
+                        .padding(.vertical, compact ? 24 : 40)
+                        .frame(maxWidth: .infinity, minHeight: size.height)
                     }
-                } else {
-                    content.frame(maxHeight: .infinity)
+                    .scrollBounceBehavior(.basedOnSize)
                 }
             }
         }
         .onAppear {
             show = true
+            loadIdentity()
             // The load result is threaded through explicitly rather than
             // re-read from `pendingMessages`, so the timer length can never
             // depend on when SwiftUI publishes the state write.
             startDismissTimer(gated: loadPendingAcknowledgements())
+            UIAccessibility.post(notification: .announcement, argument: "\(title). \(message)")
         }
         .onDisappear {
             dismissTask?.cancel()
             dismissTask = nil
+        }
+    }
+
+    private func badge(size: CGFloat) -> some View {
+        let p = theme.palette
+        let visible = show || reduceMotion
+        return ZStack {
+            Circle()
+                .fill(p.primaryFill)
+                .frame(width: size, height: size)
+                .shadow(color: p.primaryShadow, radius: 30, y: 12)
+                .scaleEffect(visible ? 1 : 0.5)
+                .opacity(visible ? 1 : 0)
+            Image(systemName: didClockIn ? "checkmark" : "hand.wave.fill")
+                .font(.system(size: size * 0.5, weight: .black))
+                .foregroundStyle(p.onAccent)
+                .scaleEffect(visible ? 1 : 0.2)
+                .opacity(visible ? 1 : 0)
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.6), value: show)
+        .accessibilityHidden(true)
+    }
+
+    private func titleBlock(alignment: HorizontalAlignment, compact: Bool) -> some View {
+        let titleSize: CGFloat = compact ? 40 : 60
+        return VStack(alignment: alignment, spacing: 8) {
+            Text(title)
+                .font(theme.type.display(titleSize))
+                .tracking(theme.type.displayTracking(titleSize))
+                .foregroundStyle(theme.palette.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .accessibilityAddTraits(.isHeader)
+            Text(message)
+                .font(theme.type.body(compact ? 18 : 22))
+                .foregroundStyle(theme.palette.textMuted)
+                .multilineTextAlignment(alignment == .center ? .center : .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The punch itself is already committed: these cards are the only
+    /// reason the screen is still up.
+    @ViewBuilder
+    private var acknowledgementContent: some View {
+        if needsAcknowledgement {
+            VStack(spacing: 16) {
+                ForEach(pendingMessages) { message in
+                    AnnouncementCard(message: message)
+                }
+                Button(action: acknowledge) {
+                    Text("Got it")
+                        .tracking(1)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .frame(maxWidth: 560)
+                .accessibilityHint("Confirms you've read the announcement")
+            }
+        }
+    }
+
+    private func loadIdentity() {
+        if let employeeID, let employee = EmployeeLookup.byID(employeeID, in: modelContext) {
+            firstName = employee.firstName.trimmingCharacters(in: .whitespaces)
+        }
+        if let punchID {
+            var descriptor = FetchDescriptor<PunchLog>(predicate: #Predicate { $0.id == punchID })
+            descriptor.fetchLimit = 1
+            shiftRole = (try? modelContext.fetch(descriptor))?.first?.shiftRole
         }
     }
 

@@ -3,7 +3,12 @@ import Observation
 
 enum ScanPurpose: Equatable {
     case punch
-    case replaceCard(employeeID: UUID)
+}
+
+/// Where Badge Station goes when the admin taps Done.
+enum BadgeStationReturn: Equatable {
+    case admin
+    case employeeDetail(UUID)
 }
 
 enum AppMode: Equatable {
@@ -20,7 +25,9 @@ enum AppMode: Equatable {
     case adminPIN
     case admin
     case adminEmployeeDetail(employeeID: UUID)
-    case bulkOnboarding
+    /// Full-screen admin flow for handing out RFID badges. `focus` opens it
+    /// with that employee already selected; `returnTo` is where Done goes.
+    case badgeStation(focus: UUID? = nil, returnTo: BadgeStationReturn = .admin)
 }
 
 @Observable
@@ -31,6 +38,14 @@ final class AppCoordinator {
 
     var mode: AppMode = .idle
     var toast: ToastMessage?
+
+    /// The admin dashboard's sidebar selection. Lives here rather than as
+    /// @State on the dashboard because full-screen detours (employee
+    /// detail, Badge Station) tear the dashboard down; keeping it here means
+    /// coming back lands on the section the admin left (e.g. Roster), not
+    /// Overview. Reset to Overview whenever the kiosk returns to Idle, so
+    /// the next admin login starts fresh.
+    var adminSection: AdminSection? = .overview
 
     /// Set to `true` while a system modal (PhotosPicker, fileImporter, camera,
     /// share sheet, etc.) is being presented. While true, scenePhase changes
@@ -73,6 +88,14 @@ final class AppCoordinator {
 
     func goHome() {
         go(to: .idle)
+        adminSection = .overview
+        onReturnHome?()
+    }
+
+    /// Fire the same debounced, opportunistic sync that returning home
+    /// triggers — for admin flows (Badge Station) that finish a burst of
+    /// edits without passing through Idle.
+    func requestSync() {
         onReturnHome?()
     }
 
@@ -109,9 +132,10 @@ final class AppCoordinator {
         case .idle, .punchSuccess:
             return
         default:
-            mode = .idle
-            resetTask?.cancel()
-            resetTask = nil
+            // Through goHome so the return-home sync hook fires (and any
+            // pending reset timer is cancelled) exactly as the Lock button
+            // does.
+            goHome()
         }
     }
 
@@ -146,7 +170,7 @@ final class AppCoordinator {
         // takes longer than the 30-second kiosk timeout. Letting it
         // auto-reset would discard the half-typed form. The Cancel
         // button or scenePhase change still gets it back to idle.
-        case .admin, .adminEmployeeDetail, .bulkOnboarding, .registering:
+        case .admin, .adminEmployeeDetail, .badgeStation, .registering:
             needs = false
         // Customer-facing kiosk states: reset after inactivity so the
         // next person walking up sees a clean Idle screen.
@@ -158,7 +182,7 @@ final class AppCoordinator {
         resetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(Self.autoResetInterval))
             guard let self, !Task.isCancelled else { return }
-            self.mode = .idle
+            self.goHome()
         }
     }
 

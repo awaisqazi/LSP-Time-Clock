@@ -60,9 +60,22 @@ enum CSVExporter {
         return String(format: "%.2f", value)
     }
 
+    /// UTF-8 byte-order mark. Excel (Mac and Windows) only reads a CSV as
+    /// UTF-8 when it starts with one; without it, accented names such as
+    /// Martínez or Saldaña open as mojibake.
+    ///
+    /// Safe for every reader of these files: the web portal's importer
+    /// (`parseCsv`, `parseKioskCsv` and `normalizeHeader` in
+    /// src/lib/dashboard/timeclock.js) strips a leading U+FEFF before the
+    /// header row is matched, `File.text()` drops it while decoding, and the
+    /// kiosk's own bulk importer (`parseImport`) strips it too.
+    static let utf8BOM = Data([0xEF, 0xBB, 0xBF])
+
     static func writeToTempFile(_ csv: String, fileName: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-        try csv.write(to: url, atomically: true, encoding: .utf8)
+        var data = utf8BOM
+        data.append(Data(csv.utf8))
+        try data.write(to: url, options: .atomic)
         return url
     }
 
@@ -148,8 +161,8 @@ enum CSVExporter {
     /// what shape the file should be in.
     static func bulkImportTemplate() -> String {
         """
-        First Name,Last Name,Email
-        Jane,Doe,jane@example.com
+        First Name,Last Name,Email,Classification,RFID Card
+        Jane,Doe,jane@example.com,Instructor,
         """
     }
 
@@ -159,6 +172,13 @@ enum CSVExporter {
         var firstName: String
         var lastName: String
         var email: String
+        /// Optional columns — `nil` when the column is absent or the cell
+        /// is blank/unrecognized, in which case the importer's defaults
+        /// (Instructor / Active / pending badge) apply.
+        var classification: EmployeeRole? = nil
+        var isActive: Bool? = nil
+        /// Already normalized with `RFIDTag.normalize`; never a placeholder.
+        var rfidTag: String? = nil
     }
 
     enum ImportError: LocalizedError {
@@ -177,7 +197,10 @@ enum CSVExporter {
     }
 
     /// Parses an uploaded CSV. Recognized headers (case-insensitive):
-    /// `First Name` + `Last Name` + `Email`, or a combined `Name` + `Email`.
+    /// `First Name` + `Last Name` + `Email`, or a combined `Name` /
+    /// `Full Name` + `Email`. Optional: `Classification` (Instructor /
+    /// Coordinator / Both), `Status` (Active / Inactive) and `RFID Card` /
+    /// `RFID Tag` / `RFID`. The app's own roster export imports cleanly.
     /// Strips a UTF-8 BOM if Numbers/Excel injected one. Rows with a blank
     /// email are skipped.
     static func parseImport(_ text: String) throws -> [ImportRow] {
@@ -205,6 +228,13 @@ enum CSVExporter {
         let combinedNameIdx = header.firstIndex(of: "name")
             ?? header.firstIndex(of: "full name")
             ?? header.firstIndex(of: "fullname")
+
+        let classificationIdx = header.firstIndex(of: "classification")
+            ?? header.firstIndex(of: "profile role")
+        let statusIdx = header.firstIndex(of: "status")
+        let rfidIdx = header.firstIndex(of: "rfid card")
+            ?? header.firstIndex(of: "rfid tag")
+            ?? header.firstIndex(of: "rfid")
 
         // Need at least one source for the name (combined or split).
         guard firstIdx != nil || lastIdx != nil || combinedNameIdx != nil else {
@@ -238,9 +268,41 @@ enum CSVExporter {
                 last = ""
             }
 
-            rows.append(ImportRow(firstName: first, lastName: last, email: email))
+            var row = ImportRow(firstName: first, lastName: last, email: email)
+            if let idx = classificationIdx {
+                row.classification = parseClassification(cell(cells, at: idx))
+            }
+            if let idx = statusIdx {
+                row.isActive = parseStatus(cell(cells, at: idx))
+            }
+            if let idx = rfidIdx {
+                row.rfidTag = parseTag(cell(cells, at: idx))
+            }
+            rows.append(row)
         }
         return rows
+    }
+
+    private static func parseClassification(_ value: String) -> EmployeeRole? {
+        let key = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return EmployeeRole.allCases.first { $0.rawValue == key || $0.displayName.lowercased() == key }
+    }
+
+    private static func parseStatus(_ value: String) -> Bool? {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "active": true
+        case "inactive": false
+        default: nil
+        }
+    }
+
+    private static func parseTag(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A placeholder that leaked into a spreadsheet is "no badge", not a
+        // badge called "PENDINGxxxx" (normalize would strip the colon).
+        guard !RFIDTag.isPlaceholder(trimmed) else { return nil }
+        let tag = RFIDTag.normalize(trimmed)
+        return tag.isEmpty ? nil : tag
     }
 
     private nonisolated static func normalizeHeader(_ value: String) -> String {

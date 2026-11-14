@@ -36,6 +36,11 @@ struct TroubleshootingView: View {
                 }
             }
         }
+        // A light reference sheet in either kiosk theme: its pages are
+        // drawn with the fixed admin palette.
+        .tint(Theme.goldInk)
+        .environment(\.kioskTheme, .classic)
+        .preferredColorScheme(.light)
     }
 
     // MARK: - Guide 1
@@ -79,7 +84,7 @@ struct TroubleshootingView: View {
                 Text("STEP 3")
                     .font(.system(size: 11, weight: .heavy, design: .rounded))
                     .tracking(2)
-                    .foregroundStyle(Theme.gold)
+                    .foregroundStyle(Theme.goldInk)
 
                 Text("Additional Tips")
                     .font(.system(size: 28, weight: .black, design: .rounded))
@@ -115,7 +120,7 @@ struct TroubleshootingView: View {
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: icon)
                 .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(Theme.gold)
+                .foregroundStyle(Theme.goldInk)
                 .frame(width: 42, height: 42)
                 .background(Circle().fill(Theme.gold.opacity(0.18)))
 
@@ -161,49 +166,83 @@ private struct GuidePage: View {
     private var isPortraitVideo: Bool { videoAspect < 1 }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text(badge.uppercased())
-                    .font(.system(size: 11, weight: .heavy, design: .rounded))
-                    .tracking(2)
-                    .foregroundStyle(Theme.gold)
-
-                Text(title)
-                    .font(.system(size: 28, weight: .black, design: .rounded))
-                    .foregroundStyle(Theme.text)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.system(size: 14, weight: .medium, design: .rounded))
-                        .foregroundStyle(Theme.textMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                videoCard
-
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                        stepRow(number: index + 1, text: step)
+        LayoutModeReader { mode, size in
+            if mode == .landscape {
+                // Video on the left at full usable height (the tutorials are
+                // portrait screen recordings, so height is what makes them
+                // legible); title and steps scroll on the right.
+                HStack(alignment: .top, spacing: 32) {
+                    videoCard(maxWidth: size.width * 0.46, maxHeight: size.height - 96)
+                        .frame(maxWidth: size.width * 0.46)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            titleBlock
+                            stepList
+                        }
+                        .padding(.bottom, 72)
                     }
+                    .scrollBounceBehavior(.basedOnSize)
+                }
+                .padding(.horizontal, 32)
+                .padding(.top, 24)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        titleBlock
+                        videoCard(maxWidth: size.width - 48, maxHeight: max(320, size.height * 0.55))
+                            .frame(maxWidth: .infinity)
+                        stepList
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 24)
+                    // Bottom inset clears the page-indicator dots from
+                    // .tabViewStyle(.page) so step text never sits underneath
+                    // the dot strip.
+                    .padding(.bottom, 72)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 24)
-            // Bottom inset clears the page-indicator dots from
-            // .tabViewStyle(.page) so step text never sits underneath
-            // the dot strip.
-            .padding(.bottom, 72)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    @ViewBuilder
-    private var videoCard: some View {
-        // Portrait videos get clamped to a phone-screenshot-sized column
-        // and centered. Landscape videos fill the available width.
-        let card = ZStack {
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(badge.uppercased())
+                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                .tracking(2)
+                .foregroundStyle(Theme.goldInk)
+
+            Text(title)
+                .font(.system(size: 28, weight: .black, design: .rounded))
+                .foregroundStyle(Theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 16, weight: .medium, design: .rounded))
+                    .foregroundStyle(Theme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var stepList: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                stepRow(number: index + 1, text: step)
+            }
+        }
+    }
+
+    /// Sized to the space available: as large as fits within `maxWidth` x
+    /// `maxHeight` at the video's own aspect ratio, so a portrait screen
+    /// recording uses the screen's height instead of a fixed narrow column.
+    private func videoCard(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
+        let widthForHeight = maxHeight * videoAspect
+        let width = max(200, min(maxWidth, widthForHeight))
+        return ZStack {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(Color.black)
 
@@ -225,22 +264,13 @@ private struct GuidePage: View {
             }
         }
         .aspectRatio(videoAspect, contentMode: .fit)
+        .frame(width: width)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(Theme.surfaceStroke, lineWidth: 1)
         )
-        .shadow(color: Theme.tan.opacity(0.18), radius: 18, y: 8)
-
-        if isPortraitVideo {
-            HStack {
-                Spacer()
-                card.frame(maxWidth: 320)
-                Spacer()
-            }
-        } else {
-            card
-        }
+        .accessibilityLabel("Tutorial video: \(title)")
     }
 
     private func stepRow(number: Int, text: String) -> some View {
@@ -252,7 +282,7 @@ private struct GuidePage: View {
                 .background(Circle().fill(Theme.gold))
 
             Text(text)
-                .font(.system(size: 15, weight: .medium, design: .rounded))
+                .font(.system(size: 17, weight: .medium, design: .rounded))
                 .foregroundStyle(Theme.text)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)

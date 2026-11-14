@@ -12,25 +12,95 @@ struct AdminDashboardView: View {
     @Query(sort: [SortDescriptor(\Employee.firstName), SortDescriptor(\Employee.lastName)])
     private var employees: [Employee]
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    /// Starts collapsed: in portrait the content gets the full width (and
+    /// coming back from a profile doesn't re-open the sidebar); the first
+    /// geometry pass switches landscape to `.all`.
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    /// Resolved from the real window geometry (both iPad orientations
+    /// report a regular size class). `nil` until the first layout pass.
+    @State private var layoutMode: LayoutMode?
+
     // iOS requires `List(selection:)` for single-selection to bind to an
     // Optional value. We treat `nil` as "fall back to Overview" downstream.
-    @State private var section: AdminSection? = .overview
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    // The value lives on the coordinator so it survives full-screen detours
+    // (employee detail, Badge Station) that rebuild this view.
+    private var section: Binding<AdminSection?> {
+        Binding(
+            get: { coordinator.adminSection },
+            set: { newValue in
+                coordinator.adminSection = newValue
+                // Portrait shows the sidebar as an overlay; picking a
+                // section should reveal it rather than leave the overlay up.
+                if layoutMode != .landscape {
+                    withAnimation { columnVisibility = .detailOnly }
+                }
+            }
+        )
+    }
 
+    /// Active staff still waiting for a badge. Deactivated people are left
+    /// out — nobody needs to hand them a card.
     private var pendingCount: Int {
-        employees.filter { $0.isPendingOnboarding }.count
+        employees.filter { $0.isActive && $0.isPendingOnboarding }.count
     }
 
     var body: some View {
+        // Landscape: sidebar + detail side by side, sidebar pinned (no
+        // toggle). Portrait: the detail gets the full 820 pt width and the
+        // sidebar slides over it from the toolbar's sidebar button, then
+        // tucks away again once a section is picked.
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
+                .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 340)
+                .toolbar(removing: layoutMode == .landscape ? .sidebarToggle : nil)
         } detail: {
             NavigationStack {
                 detail
             }
         }
-        .tint(Theme.gold)
-        .preferredColorScheme(.light)
+        .navigationSplitViewStyle(.automatic)
+        // Geometry changes (rotation, Stage Manager resize) trigger a
+        // re-check, but the shape is read from the *window*: the on-screen
+        // keyboard shrinks the content to 820 x ~810, which would read as
+        // "landscape" and pop the sidebar open mid-search.
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            applyLayout(for: Self.windowSize(fallback: size))
+        }
+        // Gold-ink tint: toolbar buttons, back buttons, date pickers and
+        // the sidebar selection all draw their text in the tint colour, and
+        // brand gold is ~1.7:1 on white.
+        .tint(Theme.goldInk)
+        .preferredColorScheme(.light)    }
+
+    /// The app window's size, which (unlike the SwiftUI container) is not
+    /// reduced by the on-screen keyboard.
+    private static func windowSize(fallback: CGSize) -> CGSize {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard let bounds = scene?.keyWindow?.bounds, bounds.width > 0, bounds.height > 0 else {
+            return fallback
+        }
+        return bounds.size
+    }
+
+    private func applyLayout(for size: CGSize) {
+        let newMode = LayoutMode.resolve(size: size, horizontalSizeClass: horizontalSizeClass)
+        guard newMode != layoutMode else { return }
+        layoutMode = newMode
+        switch newMode {
+        case .landscape:
+            columnVisibility = .all
+        case .portrait:
+            // Entering portrait (first appearance or a rotation) starts with
+            // the content; the sidebar is one tap away in the toolbar.
+            columnVisibility = .detailOnly
+        case .compact:
+            break
+        }
     }
 
     // MARK: - Sidebar
@@ -41,19 +111,19 @@ struct AdminDashboardView: View {
         // "The SwiftUI cookbook for navigation"). Plain Label.tag(_) rows
         // *can* fail to register taps depending on listStyle — using
         // NavigationLink with a matching value is the bulletproof form.
-        List(selection: $section) {
+        List(selection: section) {
             if pendingCount > 0 {
                 Section {
                     Button {
-                        coordinator.go(to: .bulkOnboarding)
+                        coordinator.go(to: .badgeStation())
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "person.crop.circle.badge.exclamationmark")
                                 .font(.system(size: 18, weight: .bold))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(pendingCount) need setup")
+                                Text("\(pendingCount) need\(pendingCount == 1 ? "s" : "") a badge")
                                     .font(.system(size: 14, weight: .heavy, design: .rounded))
-                                Text("Tap to assign cards")
+                                Text("Open Badge Station")
                                     .font(.system(size: 11, weight: .medium, design: .rounded))
                                     .foregroundStyle(Theme.text.opacity(0.7))
                             }
@@ -82,10 +152,13 @@ struct AdminDashboardView: View {
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button {
+                    AdminSessionState.shared.reset()
                     coordinator.goHome()
                 } label: {
                     Label("Lock", systemImage: "lock.fill")
                 }
+                .accessibilityLabel("Lock admin")
+                .accessibilityHint("Returns to the time clock.")
             }
         }
     }
@@ -94,12 +167,13 @@ struct AdminDashboardView: View {
 
     @ViewBuilder
     private var detail: some View {
-        switch section ?? .overview {
-        case .overview:   AdminOverviewView(switchTo: { section = $0 })
+        switch coordinator.adminSection ?? .overview {
+        case .overview:   AdminOverviewView(switchTo: { coordinator.adminSection = $0 })
         case .roster:     AdminRosterView()
         case .timesheets: AdminTimesheetsView()
         case .audit:      AdminAuditView()
         case .sync:       AdminSyncView()
+        case .appearance: AdminAppearanceView()
         }
     }
 }
@@ -110,6 +184,7 @@ enum AdminSection: String, CaseIterable, Identifiable, Hashable {
     case timesheets
     case audit
     case sync
+    case appearance
 
     var id: String { rawValue }
 
@@ -120,6 +195,7 @@ enum AdminSection: String, CaseIterable, Identifiable, Hashable {
         case .timesheets: "Timesheets"
         case .audit:      "Audit"
         case .sync:       "Cloud Sync"
+        case .appearance: "Appearance"
         }
     }
 
@@ -130,6 +206,7 @@ enum AdminSection: String, CaseIterable, Identifiable, Hashable {
         case .timesheets: "calendar"
         case .audit:      "exclamationmark.triangle.fill"
         case .sync:       "arrow.triangle.2.circlepath.icloud"
+        case .appearance: "paintpalette.fill"
         }
     }
 }
@@ -218,25 +295,39 @@ struct MetricTile: View {
     }
 }
 
+/// Circular staff photo with an initials fallback. The photo is a cached,
+/// off-main-thread thumbnail (`AvatarThumbnailCache`), so long lists and the
+/// 30-second Overview ticker never re-decode full-size JPEGs in `body`.
 struct EmployeeAvatar: View {
     let employee: Employee
     var size: CGFloat = 40
 
+    @State private var image: UIImage?
+
     var body: some View {
-        Group {
-            if let img = PhotoStorage.load(fileName: employee.photoFileName) {
-                Image(uiImage: img).resizable().scaledToFill()
+        let fileName = employee.photoFileName
+        let pixel = AvatarThumbnailCache.pixelBucket(forPointSize: size)
+        ZStack {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
             } else {
-                ZStack {
-                    Circle().fill(Theme.tan.opacity(0.18))
-                    Text(initials)
-                        .font(.system(size: size * 0.36, weight: .heavy, design: .rounded))
-                        .foregroundStyle(Theme.textMuted)
-                }
+                Circle().fill(Theme.tan.opacity(0.18))
+                Text(initials)
+                    .font(.system(size: size * 0.36, weight: .heavy, design: .rounded))
+                    .foregroundStyle(Theme.textMuted)
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        .accessibilityHidden(true)
+        .task(id: "\(fileName)@\(Int(pixel))") {
+            guard !fileName.isEmpty else { image = nil; return }
+            if let hit = AvatarThumbnailCache.cached(fileName, maxPixel: pixel) {
+                image = hit
+                return
+            }
+            image = await AvatarThumbnailCache.load(fileName, maxPixel: pixel)
+        }
     }
 
     private var initials: String {

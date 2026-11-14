@@ -1,8 +1,18 @@
 import Foundation
 import UIKit
+import ImageIO
 
 enum PhotoStorage {
-    static var directory: URL {
+    /// Decoded, display-ready thumbnails keyed by file name + pixel size.
+    /// File names are UUIDs and never reused for different content, so the
+    /// only invalidation needed is on delete.
+    nonisolated(unsafe) private static let thumbnailCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    nonisolated static var directory: URL {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         let photos = docs.appendingPathComponent("EmployeePhotos", isDirectory: true)
@@ -12,7 +22,7 @@ enum PhotoStorage {
         return photos
     }
 
-    static func url(for fileName: String) -> URL {
+    nonisolated static func url(for fileName: String) -> URL {
         directory.appendingPathComponent(fileName)
     }
 
@@ -37,9 +47,44 @@ enum PhotoStorage {
         return UIImage(data: data)
     }
 
+    /// A downsampled, already-decoded image no larger than `maxPixel` on its
+    /// long edge, cached in memory. Use this from views instead of `load`,
+    /// which reads and decodes the full-size JPEG on every call.
+    nonisolated static func thumbnail(fileName: String, maxPixel: CGFloat) -> UIImage? {
+        guard !fileName.isEmpty else { return nil }
+        let key = "\(fileName)@\(Int(maxPixel))" as NSString
+        if let hit = thumbnailCache.object(forKey: key) { return hit }
+
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url(for: fileName) as CFURL, options as CFDictionary) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let image = UIImage(cgImage: cg)
+        thumbnailCache.setObject(image, forKey: key)
+        return image
+    }
+
+    /// Off-main-thread variant of `thumbnail` for views that load on appear.
+    static func loadThumbnail(fileName: String, maxPixel: CGFloat) async -> UIImage? {
+        guard !fileName.isEmpty else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            thumbnail(fileName: fileName, maxPixel: maxPixel)
+        }.value
+    }
+
     static func delete(fileName: String) {
         guard !fileName.isEmpty else { return }
         try? FileManager.default.removeItem(at: url(for: fileName))
+        thumbnailCache.removeAllObjects()
     }
 }
 

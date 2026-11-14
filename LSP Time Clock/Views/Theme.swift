@@ -1,10 +1,17 @@
 import SwiftUI
 
-enum Theme {
+/// Admin (light) palette. `nonisolated` so the kiosk theme values, which
+/// are built outside the main actor, can reuse these exact colours.
+nonisolated enum Theme {
     // Brand palette (from latinasweatproject.com)
     static let gold  = Color(red: 1.000, green: 0.741, blue: 0.349)   // #ffbd59
     static let tan   = Color(red: 0.710, green: 0.631, blue: 0.553)   // #b5a18d
     static let cream = Color(red: 0.953, green: 0.933, blue: 0.918)   // #f3eeea
+
+    /// Gold-toned ink for TEXT and small icons on light surfaces (#8a5700,
+    /// the website's `brand-ink`). `gold` itself is ~1.7:1 on white and must
+    /// only be used for fills, never for text.
+    static let goldInk = Color(red: 0.541, green: 0.341, blue: 0.000)
 
     // Semantic aliases
     static let accent      = gold
@@ -44,42 +51,52 @@ enum Theme {
 }
 
 struct StudioLogo: View {
+    @Environment(\.kioskTheme) private var theme
     var size: CGFloat = 96
     var showsTitle: Bool = false
 
     var body: some View {
         VStack(spacing: 10) {
-            Image("logo")
+            Image(theme.assets.logoImage)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size, height: size)
-                .shadow(color: Theme.tan.opacity(0.35), radius: 14, y: 6)
+                .accessibilityLabel("Latina Sweat Project")
 
             if showsTitle {
-                Text("INSTRUCTOR TIME CLOCK")
-                    .font(.system(size: size * 0.12, weight: .heavy, design: .rounded))
-                    .tracking(6)
-                    .foregroundStyle(Theme.textMuted)
+                Text("STAFF TIME CLOCK")
+                    .font(theme.type.eyebrow(size * 0.12))
+                    .tracking(theme.type.eyebrowTracking(size * 0.12))
+                    .foregroundStyle(theme.palette.textMuted)
             }
         }
     }
 }
 
+/// Primary call to action. Reads the kiosk theme from the environment; the
+/// default (`.classic`) is the original gold gradient, so admin screens are
+/// unchanged. Disabled buttons get a real flat, low-emphasis look driven by
+/// `isEnabled`, so call sites don't need to hand-roll `.opacity(...)`.
 struct PrimaryButtonStyle: ButtonStyle {
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.kioskTheme) private var theme
+
     func makeBody(configuration: Configuration) -> some View {
         let isCompact = hSizeClass == .compact
+        let p = theme.palette
         return configuration.label
-            .font(.system(size: isCompact ? 18 : 22, weight: .bold, design: .rounded))
-            .foregroundStyle(Theme.text)
+            .font(theme.type.button(isCompact ? 18 : 22))
+            .foregroundStyle(isEnabled ? p.primaryText : p.primaryDisabledText)
             .frame(maxWidth: .infinity)
             .padding(.vertical, isCompact ? 16 : 22)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Theme.brandGradient)
+                    .fill(isEnabled ? p.primaryFill : p.primaryDisabledFill)
             )
-            .shadow(color: Theme.gold.opacity(0.35), radius: 18, y: 8)
+            .shadow(color: isEnabled ? p.primaryShadow : .clear, radius: 18, y: 8)
+            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
     }
@@ -87,39 +104,47 @@ struct PrimaryButtonStyle: ButtonStyle {
 
 struct SecondaryButtonStyle: ButtonStyle {
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.kioskTheme) private var theme
+
     func makeBody(configuration: Configuration) -> some View {
         let isCompact = hSizeClass == .compact
+        let p = theme.palette
         return configuration.label
-            .font(.system(size: isCompact ? 16 : 18, weight: .semibold, design: .rounded))
-            .foregroundStyle(Theme.text)
+            .font(theme.type.body(isCompact ? 16 : 18, weight: .semibold))
+            .foregroundStyle(isEnabled ? p.secondaryText : p.secondaryDisabledText)
             .frame(maxWidth: .infinity)
             .padding(.vertical, isCompact ? 13 : 16)
             .background(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Theme.surface)
+                    .fill(p.secondaryFill)
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Theme.surfaceStroke, lineWidth: 1.5)
+                            .stroke(p.secondaryStroke.opacity(isEnabled ? 1 : 0.5), lineWidth: 1.5)
                     )
             )
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
 struct CardBackground: ViewModifier {
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.kioskTheme) private var theme
+
     func body(content: Content) -> some View {
         let pad: CGFloat = hSizeClass == .compact ? 20 : 28
+        let p = theme.palette
         return content
             .padding(pad)
             .background(
                 RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(Theme.surface)
+                    .fill(p.surface)
                     .overlay(
                         RoundedRectangle(cornerRadius: 28, style: .continuous)
-                            .stroke(Theme.surfaceStroke, lineWidth: 1)
+                            .stroke(p.surfaceStroke, lineWidth: 1)
                     )
-                    .shadow(color: Theme.tan.opacity(0.15), radius: 20, y: 6)
+                    .shadow(color: p.cardShadow, radius: 20, y: 6)
             )
     }
 }

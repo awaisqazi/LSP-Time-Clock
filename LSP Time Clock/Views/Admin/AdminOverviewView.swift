@@ -5,10 +5,14 @@ import Combine
 /// Overview / "at-a-glance" dashboard. The first thing an admin sees when
 /// they unlock the kiosk: who's on the clock, how many hours have been
 /// tracked this week, and which shifts look forgotten.
+///
+/// Layout: the four metrics sit in one row in both iPad orientations. In
+/// landscape the clocked-in tiles and the missed-punch list sit side by side
+/// (when there are missed punches) so both are above the fold; in portrait
+/// they stack.
 struct AdminOverviewView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.modelContext) private var modelContext
-    @Environment(\.horizontalSizeClass) private var hSizeClass
 
     @Query private var employees: [Employee]
     @Query private var allLogs: [PunchLog]
@@ -18,19 +22,16 @@ struct AdminOverviewView: View {
     var switchTo: (AdminSection) -> Void
 
     @State private var now: Date = .now
+    @State private var pendingForceOutID: UUID?
     private let ticker = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
-
-    private var isCompact: Bool { hSizeClass == .compact }
 
     private var activeEmployees: [Employee] { employees.filter { $0.isActive } }
 
-    private var clockedIn: [Employee] {
+    private var clockedIn: [(employee: Employee, shift: PunchLog?)] {
         activeEmployees
             .filter { $0.isCurrentlyClockedIn }
-            .sorted { lhs, rhs in
-                (openShift(for: lhs)?.clockInTime ?? .distantFuture)
-                    < (openShift(for: rhs)?.clockInTime ?? .distantFuture)
-            }
+            .map { ($0, openShift(for: $0)) }
+            .sorted { ($0.shift?.clockInTime ?? .distantFuture) < ($1.shift?.clockInTime ?? .distantFuture) }
     }
 
     private var hoursThisWeek: Double {
@@ -53,41 +54,54 @@ struct AdminOverviewView: View {
     }
 
     private var missedPunches: [PunchLog] {
-        let twelveHoursAgo = now.addingTimeInterval(-12 * 3600)
-        return allLogs
-            .filter { $0.isOpen && $0.clockInTime < twelveHoursAgo }
-            .sorted { $0.clockInTime < $1.clockInTime }
+        MissedPunches.missed(in: allLogs, now: now)
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                metricsGrid
-                clockedInCard
-                if !missedPunches.isEmpty {
-                    missedPunchesCard
+        let clockedIn = self.clockedIn
+        let missed = missedPunches
+
+        LayoutModeReader { mode, _ in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    metricsGrid(onSite: clockedIn.count, compact: mode.isCompact)
+
+                    if mode.isLandscape && !missed.isEmpty {
+                        HStack(alignment: .top, spacing: 20) {
+                            clockedInCard(clockedIn, minTile: 220)
+                                .frame(maxWidth: .infinity)
+                            missedPunchesCard(missed)
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        clockedInCard(clockedIn, minTile: 250)
+                        if !missed.isEmpty {
+                            missedPunchesCard(missed)
+                        }
+                    }
                 }
+                .padding(mode.isCompact ? 16 : 24)
+                .frame(maxWidth: 1100)
+                .frame(maxWidth: .infinity)
             }
-            .padding(isCompact ? 16 : 24)
-            .frame(maxWidth: 1100)
-            .frame(maxWidth: .infinity)
         }
         .background(Theme.backgroundGradient.ignoresSafeArea())
         .navigationTitle("Overview")
         .navigationBarTitleDisplayMode(.inline)
         .onReceive(ticker) { now = $0 }
+        .onAppear { now = .now }
     }
 
     // MARK: - Sections
 
-    private var metricsGrid: some View {
+    private func metricsGrid(onSite: Int, compact: Bool) -> some View {
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 220), spacing: 16)],
+            columns: [GridItem(.adaptive(minimum: compact ? 150 : 170), spacing: 16)],
             spacing: 16
         ) {
             MetricTile(
                 title: "Currently On-Site",
-                value: "\(clockedIn.count)",
+                value: "\(onSite)",
                 icon: "person.fill.checkmark",
                 tint: Theme.success
             )
@@ -95,13 +109,13 @@ struct AdminOverviewView: View {
                 title: "Hours This Week",
                 value: String(format: "%.1f", hoursThisWeek),
                 icon: "clock.fill",
-                tint: Theme.gold
+                tint: Theme.goldInk
             )
             MetricTile(
                 title: "Punches Today",
                 value: "\(punchesToday)",
                 icon: "wave.3.right",
-                tint: Theme.tan
+                tint: Theme.textMuted
             )
             MetricTile(
                 title: "Active Roster",
@@ -112,79 +126,75 @@ struct AdminOverviewView: View {
         }
     }
 
-    private var clockedInCard: some View {
+    private func clockedInCard(_ list: [(employee: Employee, shift: PunchLog?)], minTile: CGFloat) -> some View {
         DashboardCard("Currently Clocked In") {
-            if clockedIn.isEmpty {
-                emptyClockedIn
+            if list.isEmpty {
+                AdminEmptyState(
+                    icon: "moon.zzz.fill",
+                    title: "Nobody is clocked in",
+                    message: "People appear here as soon as they clock in."
+                )
             } else {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 240), spacing: 12)],
+                    columns: [GridItem(.adaptive(minimum: minTile), spacing: 12, alignment: .top)],
                     spacing: 12
                 ) {
-                    ForEach(clockedIn) { emp in
+                    ForEach(list, id: \.employee.id) { item in
                         Button {
-                            coordinator.go(to: .adminEmployeeDetail(employeeID: emp.id))
+                            coordinator.go(to: .adminEmployeeDetail(employeeID: item.employee.id))
                         } label: {
-                            clockedInTile(emp)
+                            clockedInTile(item.employee, shift: item.shift)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AdminRowButtonStyle())
                     }
                 }
             }
         }
     }
 
-    private var emptyClockedIn: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "moon.zzz.fill")
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(Theme.textFaint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Studio is empty.")
-                    .font(.system(size: 15, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Theme.textMuted)
-                Text("Nobody is currently clocked in.")
-                    .font(.system(size: 13, weight: .medium, design: .rounded))
-                    .foregroundStyle(Theme.textFaint)
-            }
-            Spacer()
-        }
-        .padding(.vertical, 6)
-    }
+    /// Name gets its own line (up to two), the shift-role pill sits on the
+    /// line below with the elapsed time, so long names no longer truncate
+    /// to "Rosa Figu…" and the pill never wraps.
+    private func clockedInTile(_ employee: Employee, shift: PunchLog?) -> some View {
+        let elapsed = shift.map { now.timeIntervalSince($0.clockInTime) } ?? 0
 
-    private func clockedInTile(_ employee: Employee) -> some View {
-        let active = openShift(for: employee)
-        let elapsed = active.map { now.timeIntervalSince($0.clockInTime) } ?? 0
-
-        return HStack(spacing: 12) {
+        return HStack(alignment: .center, spacing: 12) {
             EmployeeAvatar(employee: employee, size: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(employee.displayName)
-                        .font(.system(size: 15, weight: .heavy, design: .rounded))
-                        .foregroundStyle(Theme.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                    if let active {
-                        shiftRolePill(active.shiftRole)
-                    }
-                }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(employee.displayName)
+                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !employee.role.isEmpty {
                     Text(employee.role)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.textMuted)
                         .lineLimit(1)
                 }
-                Text("On-clock \(DurationFormat.short(elapsed))")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.success)
+                HStack(spacing: 8) {
+                    if let shift {
+                        ShiftRolePill(role: shift.shiftRole)
+                    }
+                    // Muted ink, not success green: green 12 pt text on the
+                    // tile's off-white is under 4.5:1.
+                    Label(DurationFormat.short(elapsed), systemImage: "clock")
+                        .labelStyle(.titleAndIcon)
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.right")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(Theme.textFaint)
+                .accessibilityHidden(true)
         }
         .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Theme.surfaceSubtle)
@@ -193,79 +203,38 @@ struct AdminOverviewView: View {
                         .stroke(Theme.surfaceStroke, lineWidth: 1)
                 )
         )
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(employee.displayName), \(shift?.shiftRole.displayName ?? "") shift, on the clock \(DurationFormat.short(elapsed))")
+        .accessibilityHint("Opens their profile.")
     }
 
-    /// Same compact chip used on the Timesheets list — gold for instructor
-    /// shifts, tan for coordinator shifts — so admins read both screens
-    /// the same way.
-    @ViewBuilder
-    private func shiftRolePill(_ role: ShiftRole) -> some View {
-        let label = role == .instructor ? "INSTRUCTOR" : "COORDINATOR"
-        let fill: AnyShapeStyle = role == .instructor
-            ? AnyShapeStyle(Theme.brandGradient)
-            : AnyShapeStyle(Theme.tan.opacity(0.45))
-
-        Text(label)
-            .font(.system(size: 9, weight: .heavy, design: .rounded))
-            .tracking(1.4)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(fill))
-            .foregroundStyle(Theme.text)
-    }
-
-    private var missedPunchesCard: some View {
+    private func missedPunchesCard(_ missed: [PunchLog]) -> some View {
         DashboardCard(
             "Missed Punches",
             trailing: AnyView(
-                Button("See all") { switchTo(.audit) }
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.gold)
+                Button {
+                    switchTo(.audit)
+                } label: {
+                    Text(missed.count > 3 ? "See all \(missed.count)" : "Open Audit")
+                        .font(.system(size: 14, weight: .heavy, design: .rounded))
+                        .foregroundStyle(Theme.goldInk)
+                        .padding(.horizontal, 4)
+                        .adminHitTarget()
+                }
+                .buttonStyle(AdminRowButtonStyle())
             )
         ) {
             VStack(spacing: 10) {
-                ForEach(missedPunches.prefix(3)) { log in
-                    missedRow(log)
+                ForEach(missed.prefix(3)) { log in
+                    MissedPunchRow(log: log, now: now, pendingID: $pendingForceOutID)
                 }
-                if missedPunches.count > 3 {
-                    Text("+ \(missedPunches.count - 3) more")
+                if missed.count > 3 {
+                    Text("+ \(missed.count - 3) more in Audit")
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Theme.textFaint)
+                        .foregroundStyle(Theme.textMuted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-        }
-    }
-
-    private func missedRow(_ log: PunchLog) -> some View {
-        let elapsed = now.timeIntervalSince(log.clockInTime)
-
-        return HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(Theme.warning)
-                .frame(width: 32, height: 32)
-                .background(Circle().fill(Theme.warning.opacity(0.18)))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(log.employee?.displayName ?? "—")
-                    .font(.system(size: 14, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                Text("Open \(DurationFormat.short(elapsed))")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.textMuted)
-            }
-            Spacer()
-            Button {
-                forceOut(log)
-            } label: {
-                Text("Force Out")
-                    .font(.system(size: 12, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Theme.text)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(Theme.gold))
             }
         }
     }
@@ -276,18 +245,5 @@ struct AdminOverviewView: View {
         employee.punchLogs
             .filter(\.isOpen)
             .max(by: { $0.clockInTime < $1.clockInTime })
-    }
-
-    private func forceOut(_ log: PunchLog) {
-        log.clockOutTime = now
-        log.wasForcedOut = true
-        log.markDirty()
-        // The punch is what payroll needs uploaded. `isCurrentlyClockedIn`
-        // has no server column, so dirtying the employee here would only
-        // re-push a stale profile over the portal's newer copy.
-        log.employee?.isCurrentlyClockedIn = false
-        try? modelContext.save()
-        Feedback.success()
-        coordinator.showToast("Forced out \(log.employee?.displayName ?? "shift").", style: .success)
     }
 }

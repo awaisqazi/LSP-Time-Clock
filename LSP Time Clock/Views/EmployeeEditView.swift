@@ -7,9 +7,8 @@ import PhotosUI
 /// of the admin PIN — the dashboard is already unlocked, but mutating an
 /// existing record is still treated as a privileged action.
 ///
-/// RFID assignment is intentionally NOT exposed here; the "Replace Lost
-/// Card" flow on the detail view handles that with its own fee-collection
-/// confirmation.
+/// RFID assignment is intentionally NOT exposed here; Badge Station (via
+/// "Assign Badge" / "Replace Lost Card" on the detail view) owns that.
 struct EmployeeEditView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppCoordinator.self) private var coordinator
@@ -31,11 +30,13 @@ struct EmployeeEditView: View {
     /// file on every save and avoid a flaky "is the displayed image the
     /// stored one or a fresh pick?" check.
     @State private var newImage: UIImage?
+    @State private var existingImage: UIImage?
     @State private var pickedItem: PhotosPickerItem?
     @State private var showingCamera = false
     @State private var showingPhotosPicker = false
 
     @State private var askingPIN = false
+    @State private var twoColumns = false
     @State private var saveError: String?
 
     @FocusState private var focused: Field?
@@ -53,7 +54,7 @@ struct EmployeeEditView: View {
     private var canSave: Bool {
         !trimmedFirst.isEmpty &&
         !trimmedLast.isEmpty &&
-        isValidEmail(trimmedEmail) &&
+        EmployeeLookup.isValidEmail(trimmedEmail) &&
         isValidPIN(trimmedPIN) &&
         hasChanges
     }
@@ -82,67 +83,46 @@ struct EmployeeEditView: View {
                 Theme.backgroundGradient.ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: isCompact ? 18 : 24) {
-                        photoSection
-
-                        VStack(spacing: isCompact ? 12 : 16) {
-                            textField("First name", text: $firstName, field: .first)
-                            textField("Last name", text: $lastName, field: .last)
-                            textField("Email", text: $email, field: .email, keyboard: .emailAddress)
-                        }
-                        .card()
-
-                        VStack(spacing: isCompact ? 12 : 16) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("CLASSIFICATION")
-                                    .font(.system(size: 11, weight: .heavy, design: .rounded))
-                                    .tracking(2)
-                                    .foregroundStyle(Theme.textFaint)
-                                Picker("Classification", selection: $profileRole) {
-                                    ForEach(EmployeeRole.allCases) { role in
-                                        Text(role.displayName).tag(role)
-                                    }
+                    Group {
+                        if twoColumns {
+                            // Wide sheet (landscape page sheet): who on the
+                            // left, how they clock in on the right, so every
+                            // field is above the fold without scrolling.
+                            HStack(alignment: .top, spacing: 20) {
+                                VStack(spacing: 20) {
+                                    photoSection
+                                    nameCard
                                 }
-                                .pickerStyle(.segmented)
-                            }
-
-                            textField("Role", text: $role, field: .role)
-                            textField("PIN (4 digits, optional)", text: $pin, field: .pin, keyboard: .numberPad)
-
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("ACTIVE")
-                                        .font(.system(size: 11, weight: .heavy, design: .rounded))
-                                        .tracking(2)
-                                        .foregroundStyle(Theme.textFaint)
-                                    Text(isActive
-                                         ? "Visible in roster, can clock in."
-                                         : "Hidden from active roster, history kept.")
-                                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                                        .foregroundStyle(Theme.textMuted)
+                                .frame(maxWidth: .infinity)
+                                VStack(spacing: 20) {
+                                    settingsCard
+                                    errorText
                                 }
-                                Spacer()
-                                Toggle("", isOn: $isActive)
-                                    .labelsHidden()
-                                    .tint(Theme.success)
+                                .frame(maxWidth: .infinity)
                             }
-                            .padding(.vertical, 6)
-                        }
-                        .card()
-
-                        if let saveError {
-                            Text(saveError)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(Theme.danger)
+                        } else {
+                            VStack(spacing: isCompact ? 18 : 24) {
+                                photoSection
+                                nameCard
+                                settingsCard
+                                errorText
+                            }
+                            .frame(maxWidth: 720)
                         }
                     }
                     .padding(isCompact ? 16 : 24)
-                    .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                // Width only — the keyboard changes the height, and the
+                // layout must not flip while someone is typing.
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.size.width >= 880
+                } action: { wide in
+                    twoColumns = wide
+                }
             }
-            .navigationTitle("Edit Instructor")
+            .navigationTitle("Edit Profile")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -157,6 +137,10 @@ struct EmployeeEditView: View {
                 }
             }
         }
+        // A page sheet rather than the default form sheet: in landscape
+        // (820 pt tall) the form sheet left the PIN / Active controls below
+        // the fold.
+        .presentationSizing(.page)
         .onAppear {
             firstName = employee.firstName
             lastName = employee.lastName
@@ -166,6 +150,8 @@ struct EmployeeEditView: View {
             isActive = employee.isActive
             profileRole = employee.profileRole
         }
+        .task { await loadExistingPhoto() }
+        .tint(Theme.goldInk)
         .onChange(of: pickedItem) { _, newItem in
             Task { await loadPicked(newItem) }
         }
@@ -211,10 +197,70 @@ struct EmployeeEditView: View {
 
     // MARK: - Sections
 
-    private var photoSection: some View {
-        let size: CGFloat = isCompact ? 140 : 170
+    private var nameCard: some View {
+        VStack(spacing: isCompact ? 12 : 16) {
+            textField("First name", text: $firstName, field: .first)
+            textField("Last name", text: $lastName, field: .last)
+            textField("Email", text: $email, field: .email, keyboard: .emailAddress)
+        }
+        .card()
+    }
 
-        return VStack(spacing: 12) {
+    @ViewBuilder
+    private var errorText: some View {
+        if let saveError {
+            Text(saveError)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Theme.danger)
+        }
+    }
+
+    private var settingsCard: some View {
+        VStack(spacing: isCompact ? 12 : 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("CLASSIFICATION")
+                    .font(.system(size: 11, weight: .heavy, design: .rounded))
+                    .tracking(2)
+                    .foregroundStyle(Theme.textFaint)
+                Picker("Classification", selection: $profileRole) {
+                    ForEach(EmployeeRole.allCases) { role in
+                        Text(role.displayName).tag(role)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+    
+            textField("Job title (optional)", text: $role, field: .role)
+            textField("PIN (4 digits, optional)", text: $pin, field: .pin, keyboard: .numberPad)
+    
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ACTIVE")
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .tracking(2)
+                        .foregroundStyle(Theme.textFaint)
+                    Text(isActive
+                         ? "Visible in roster, can clock in."
+                         : "Hidden from active roster, history kept.")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                Spacer()
+                Toggle("", isOn: $isActive)
+                    .labelsHidden()
+                    .tint(Theme.success)
+            }
+            .padding(.vertical, 6)
+        }
+        .card()
+    }
+
+    /// Photo beside its two buttons (it used to sit above them, centred,
+    /// costing ~100 pt of sheet height before the first field).
+    private var photoSection: some View {
+        let size: CGFloat = isCompact ? 110 : 124
+
+        return HStack(spacing: 16) {
             ZStack {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .fill(Theme.surface)
@@ -240,34 +286,43 @@ struct EmployeeEditView: View {
                     .foregroundStyle(Theme.textFaint)
                 }
             }
+            .accessibilityLabel(displayedImage == nil ? "No photo" : "Profile photo")
 
-            HStack(spacing: 12) {
+            VStack(spacing: 10) {
                 Button {
                     coordinator.setPresentingSystemModal(true)
                     showingCamera = true
                 } label: {
-                    Label(isCompact ? "Camera" : "Take Photo", systemImage: "camera.fill")
+                    Label("Take Photo", systemImage: "camera.fill")
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                 }
-                .buttonStyle(SecondaryButtonStyle())
+                .buttonStyle(AdminActionButtonStyle())
 
                 Button {
                     coordinator.setPresentingSystemModal(true)
                     showingPhotosPicker = true
                 } label: {
-                    Label(isCompact ? "Library" : "Photo Library", systemImage: "photo.on.rectangle")
+                    Label("Photo Library", systemImage: "photo.on.rectangle")
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                 }
-                .buttonStyle(SecondaryButtonStyle())
+                .buttonStyle(AdminActionButtonStyle())
             }
         }
     }
 
+    /// The new pick if there is one, otherwise the stored photo — decoded
+    /// once off the main thread (`loadExistingPhoto`) instead of with a
+    /// synchronous full-size decode on every keystroke.
     private var displayedImage: UIImage? {
-        if let newImage { return newImage }
-        return PhotoStorage.load(fileName: employee.photoFileName)
+        newImage ?? existingImage
+    }
+
+    private func loadExistingPhoto() async {
+        let fileName = employee.photoFileName
+        guard !fileName.isEmpty else { return }
+        existingImage = await AvatarThumbnailCache.load(fileName, maxPixel: AvatarThumbnailCache.largePixel)
     }
 
     private func textField(
@@ -290,11 +345,12 @@ struct EmployeeEditView: View {
                 .onSubmit { advanceFocus(from: field) }
                 .font(.system(size: isCompact ? 18 : 22, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.text)
-                .tint(Theme.gold)
+                .tint(Theme.goldInk)
                 .padding(.vertical, 10)
+                .accessibilityLabel(title)
                 .overlay(
                     Rectangle()
-                        .fill(focused == field ? Theme.gold : Theme.surfaceStroke)
+                        .fill(focused == field ? Theme.goldInk : Theme.surfaceStroke)
                         .frame(height: 1.5),
                     alignment: .bottom
                 )
@@ -329,10 +385,10 @@ struct EmployeeEditView: View {
 
         // Detect email collisions with another instructor (model doesn't
         // enforce uniqueness on email, so we have to check ourselves).
-        if trimmedEmail != employee.email,
-           let conflict = findEmployee(byEmail: trimmedEmail),
+        if trimmedEmail != EmployeeLookup.normalizedEmail(employee.email),
+           let conflict = EmployeeLookup.byEmail(trimmedEmail, in: modelContext),
            conflict.id != employee.id {
-            saveError = "Another instructor already uses \(trimmedEmail)."
+            saveError = "Another staff member already uses \(trimmedEmail)."
             Feedback.error()
             return
         }
@@ -381,19 +437,5 @@ struct EmployeeEditView: View {
             saveError = error.localizedDescription
             Feedback.error()
         }
-    }
-
-    private func findEmployee(byEmail email: String) -> Employee? {
-        var descriptor = FetchDescriptor<Employee>(
-            predicate: #Predicate { $0.email == email }
-        )
-        descriptor.fetchLimit = 1
-        return (try? modelContext.fetch(descriptor))?.first
-    }
-
-    private func isValidEmail(_ value: String) -> Bool {
-        let trimmed = value.trimmingCharacters(in: .whitespaces)
-        guard trimmed.contains("@"), trimmed.contains(".") else { return false }
-        return trimmed.count >= 5
     }
 }

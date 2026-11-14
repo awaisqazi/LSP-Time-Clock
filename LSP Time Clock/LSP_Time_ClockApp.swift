@@ -10,10 +10,34 @@ import SwiftData
 struct LSP_Time_ClockApp: App {
     @State private var coordinator: AppCoordinator
     @State private var syncEngine: SyncEngine
+    /// Per-device kiosk look and welcome-screen behaviour (Admin › Appearance).
+    @State private var kioskSettings = KioskSettings()
+    @Environment(\.scenePhase) private var scenePhase
 
     private let sharedModelContainer: ModelContainer
+    private let isRunningSyncSelfTest: Bool
 
     init() {
+        // Public Sans for the Mural Park kiosk theme. Falls back to the
+        // system font if the bundled file can't be registered.
+        BrandFonts.register()
+
+        #if DEBUG
+        // `-runSyncSelfTest`: run the sync self-test against an in-memory
+        // store and a scripted fake server, print the results, and exit.
+        // The real store, Keychain items, settings and network are never
+        // touched in this mode. Compiled out of Release builds.
+        if ProcessInfo.processInfo.arguments.contains("-runSyncSelfTest") {
+            let container = SyncSelfTest.makeInMemoryContainer()
+            sharedModelContainer = container
+            isRunningSyncSelfTest = true
+            _coordinator = State(initialValue: AppCoordinator())
+            _syncEngine = State(initialValue: SyncSelfTest.makeInertEngine(container: container))
+            return
+        }
+        #endif
+        isRunningSyncSelfTest = false
+
         let schema = Schema([
             Employee.self,
             PunchLog.self,
@@ -45,15 +69,42 @@ struct LSP_Time_ClockApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environment(coordinator)
-                .environment(syncEngine)
-                .task {
-                    // Launch sync: un-debounced so a kiosk that was rebooted
-                    // after an offline stretch uploads immediately.
-                    await syncEngine.syncNow()
-                }
+            if isRunningSyncSelfTest {
+                selfTestScreen
+            } else {
+                ContentView()
+                    .environment(coordinator)
+                    .environment(syncEngine)
+                    .environment(kioskSettings)
+                    .task {
+                        // Launch sync: un-debounced so a kiosk that was
+                        // rebooted after an offline stretch uploads
+                        // immediately. The engine owns the run task.
+                        syncEngine.requestSync(minInterval: 0)
+                    }
+            }
         }
         .modelContainer(sharedModelContainer)
+        .onChange(of: scenePhase) { _, phase in
+            // iPad woke / app came back to the foreground: catch up
+            // (debounced inside the engine; coalesces with the launch run).
+            if phase == .active, !isRunningSyncSelfTest {
+                syncEngine.sceneDidBecomeActive()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var selfTestScreen: some View {
+        #if DEBUG
+        Text("Running sync self-test…")
+            .font(.system(size: 20, weight: .semibold, design: .rounded))
+            .task {
+                let result = await SyncSelfTest.runAll()
+                exit(result.failed == 0 ? 0 : 1)
+            }
+        #else
+        EmptyView()
+        #endif
     }
 }

@@ -1,16 +1,10 @@
 import Foundation
 
-/// Static endpoint configuration plus the device-local credential and
-/// session store for the Supabase backend the kiosk syncs against.
-///
-/// Everything mutable lives in `UserDefaults` rather than the Keychain,
-/// deliberately. This build is side-loaded onto exactly one studio-owned
-/// iPad that boots straight into kiosk mode and is expected to keep
-/// punching people in unattended for weeks; the Keychain would add
-/// entitlement and "device locked, item unavailable" failure modes to a
-/// credential that only unlocks a machine account whose RLS grants reach
-/// nothing but the five `timeclock_*` tables. If this app ever ships to
-/// more than one device, move `devicePassword` to the Keychain first.
+/// Static endpoint configuration plus the device identity the kiosk syncs
+/// under. Secrets (password, access/refresh tokens) live in
+/// `CredentialStore` — the Keychain, with a verified fallback to
+/// `UserDefaults` if the Keychain ever refuses a write. Non-secret sync
+/// bookkeeping lives in `SyncStateStore`.
 nonisolated enum SupabaseConfig {
 
     // MARK: - Fixed project settings
@@ -23,85 +17,45 @@ nonisolated enum SupabaseConfig {
 
     static let defaultDeviceEmail = "timeclock-kiosk@latinasweatproject.com"
 
-    /// Intentionally empty — the password is typed once on the device from
-    /// the admin Cloud Sync screen and never committed to the repo.
-    static let defaultDevicePassword = ""
+    /// How far back an incremental pull reaches behind the stored watermark
+    /// until that watermark has settled. Covers a row stamped by a BEFORE
+    /// trigger at time T but committed a little later, after we had already
+    /// read past T (assumes no write transaction stays open longer than
+    /// this). See `PullWatermark.settled`.
+    static let pullOverlap: TimeInterval = 60
 
-    /// Primary key of this kiosk's row in `timeclock_kiosk_status`.
-    static let kioskID = "studio-ipad"
-
-    /// How far back the incremental pull reaches beyond the stored
-    /// watermark. Covers clock skew between the iPad and Postgres plus the
-    /// window between a row being stamped and the transaction committing,
-    /// either of which could otherwise let an update slip through unseen.
-    static let watermarkSlack: TimeInterval = 60
-
-    // MARK: - Storage keys
-
-    private enum Key {
-        static let deviceEmail = "supabase.deviceEmail"
-        static let devicePassword = "supabase.devicePassword"
-        static let accessToken = "supabase.accessToken"
-        static let refreshToken = "supabase.refreshToken"
-        static let expiresAt = "supabase.tokenExpiresAt"
-        static let watermark = "supabase.pullWatermark"
-    }
-
-    private static var defaults: UserDefaults { .standard }
-
-    // MARK: - Credentials
+    // MARK: - Credentials (thin facade over the live store)
 
     static var deviceEmail: String {
-        get { defaults.string(forKey: Key.deviceEmail) ?? defaultDeviceEmail }
-        set { defaults.set(newValue, forKey: Key.deviceEmail) }
-    }
-
-    static var devicePassword: String {
-        get { defaults.string(forKey: Key.devicePassword) ?? defaultDevicePassword }
-        set { defaults.set(newValue, forKey: Key.devicePassword) }
+        get { CredentialStore.live.email }
+        set { CredentialStore.live.email = newValue }
     }
 
     /// Sync is opt-in: with no password stored the engine bails out
     /// silently on every trigger so a studio that hasn't been set up yet
     /// behaves exactly like the old offline-only build.
-    static var isConfigured: Bool {
-        !deviceEmail.trimmingCharacters(in: .whitespaces).isEmpty &&
-        !devicePassword.isEmpty
-    }
+    static var isConfigured: Bool { CredentialStore.live.isConfigured }
 
-    // MARK: - Session
+    // MARK: - Legacy keys (read once for migration)
 
-    static var accessToken: String? {
-        get { defaults.string(forKey: Key.accessToken) }
-        set { defaults.set(newValue, forKey: Key.accessToken) }
-    }
+    /// The single pull watermark shared by employees and punches in builds
+    /// before per-table paging. Only read by `SyncStateStore`'s migration.
+    static let legacyPullWatermarkKey = "supabase.pullWatermark"
 
-    static var refreshToken: String? {
-        get { defaults.string(forKey: Key.refreshToken) }
-        set { defaults.set(newValue, forKey: Key.refreshToken) }
-    }
+    // MARK: - Device identity
 
-    static var tokenExpiresAt: Date? {
-        get {
-            let raw = defaults.double(forKey: Key.expiresAt)
-            return raw > 0 ? Date(timeIntervalSince1970: raw) : nil
+    /// Primary key of this kiosk's row in `timeclock_kiosk_status`, resolved
+    /// once per process. See `KioskIdentity`.
+    static let kioskID: String = KioskIdentity.resolve()
+
+    /// Human-friendly name for this iPad ("Mural Park front desk"), sent in
+    /// the heartbeat so the portal can tell kiosks apart.
+    static var deviceLabel: String {
+        get { UserDefaults.standard.string(forKey: KioskIdentity.labelKey) ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(String(trimmed.prefix(80)), forKey: KioskIdentity.labelKey)
         }
-        set { defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: Key.expiresAt) }
-    }
-
-    static func clearSession() {
-        accessToken = nil
-        refreshToken = nil
-        tokenExpiresAt = nil
-    }
-
-    // MARK: - Incremental pull watermark
-
-    /// Highest server `updated_at` this device has already merged. Starts
-    /// at the epoch so the very first sync pulls the entire dataset.
-    static var pullWatermark: Date {
-        get { Date(timeIntervalSince1970: defaults.double(forKey: Key.watermark)) }
-        set { defaults.set(newValue.timeIntervalSince1970, forKey: Key.watermark) }
     }
 
     // MARK: - Build identity
@@ -111,5 +65,66 @@ nonisolated enum SupabaseConfig {
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         return "\(short) (\(build))"
+    }
+
+    /// Hardware identifier ("iPad15,7"), or the simulated model when running
+    /// in the simulator.
+    static var deviceModel: String {
+        if let simulated = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] {
+            return "\(simulated) (Simulator)"
+        }
+        var info = utsname()
+        uname(&info)
+        return withUnsafeBytes(of: &info.machine) { buffer in
+            String(decoding: buffer.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+    }
+
+    static var osVersion: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "iPadOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }
+}
+
+/// Per-device kiosk id.
+///
+/// Builds before this one hard-coded `studio-ipad`, and the portal already
+/// has a status row under that key. An install that was already set up by
+/// an older build is that iPad, so it keeps the legacy id and its row
+/// continues; a brand-new install generates its own id so a second iPad —
+/// e.g. the one being set up at the new space — never overwrites the first
+/// one's status row.
+///
+/// "Already set up" is judged from the legacy *UserDefaults* keys only
+/// (old builds kept the password, tokens and watermark there). Keychain
+/// items are deliberately ignored: they survive deleting the app, so a test
+/// iPad that was wiped and reinstalled would otherwise claim `studio-ipad`.
+/// Must run before the Keychain migration removes the UserDefaults copies;
+/// the decision is persisted the first time and never revisited.
+nonisolated enum KioskIdentity {
+    static let legacyID = "studio-ipad"
+    static let idKey = "sync.kioskID"
+    static let labelKey = "sync.deviceLabel"
+
+    static let legacyInstallKeys = [
+        "supabase.devicePassword",
+        "supabase.accessToken",
+        "supabase.refreshToken",
+        "supabase.deviceEmail",
+    ]
+
+    static func resolve(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: idKey), !existing.isEmpty { return existing }
+        let hasLegacyKey = legacyInstallKeys.contains { key in
+            guard let value = defaults.string(forKey: key) else { return false }
+            return !value.isEmpty
+        }
+        let isExistingInstall = hasLegacyKey
+            || defaults.double(forKey: SupabaseConfig.legacyPullWatermarkKey) > 0
+        let id = isExistingInstall
+            ? legacyID
+            : "ipad-\(UUID().uuidString.prefix(8).lowercased())"
+        defaults.set(id, forKey: idKey)
+        return id
     }
 }

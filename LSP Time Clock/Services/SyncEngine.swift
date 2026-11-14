@@ -1,253 +1,120 @@
 import Foundation
 import Observation
 import SwiftData
+import UIKit
 
-// MARK: - Table names
+// MARK: - Health summary
 
-nonisolated enum SupabaseTable {
-    static let employees = "timeclock_employees"
-    static let punches = "timeclock_punches"
-    static let messages = "timeclock_messages"
-    static let receipts = "timeclock_message_receipts"
-    static let kioskStatus = "timeclock_kiosk_status"
+/// Compact, cheap-to-read sync health for an at-a-glance indicator (e.g. a
+/// small dot on the Idle screen).
+///
+/// Read it as `syncEngine.health`. It is a stored value that is only
+/// reassigned when something in it actually changes, so a view that reads
+/// it re-renders on real transitions only — not on every sync or poll.
+///
+/// - `state`:
+///   - `.notConfigured` — no kiosk password stored; sync is off.
+///   - `.syncing` — a run is uploading queued work or doing the first
+///     download. Routine "nothing to do" polls do *not* enter this state,
+///     so an indicator doesn't flicker every few minutes.
+///   - `.healthy` — last run reached the server and nothing needs a human.
+///     There may still be a few rows queued (`pendingCount`).
+///   - `.offline` — no network. Not an error: punches queue locally and go
+///     up automatically when the network returns.
+///   - `.needsAttention` — something will not fix itself: sign-in rejected,
+///     repeated failures, rows held back by the server, card-number
+///     conflicts, punches with no employee, or uploads stuck for hours.
+/// - `pendingCount`: rows waiting to upload (excludes held/orphaned rows).
+/// - `lastSuccessAt`: last fully successful run; persisted across launches.
+/// - `message`: one short human sentence describing the state.
+nonisolated struct SyncHealth: Equatable, Sendable {
+    nonisolated enum State: String, Sendable {
+        case notConfigured, syncing, healthy, offline, needsAttention
+    }
+
+    var state: State
+    var pendingCount: Int
+    var lastSuccessAt: Date?
+    var message: String
 }
 
-// MARK: - Inbound rows
-//
-// Every field except the primary key is optional. PostgREST will happily
-// hand back a null a check constraint was supposed to prevent, and a single
-// unexpected null must degrade to "skip this field" rather than "abort the
-// whole sync".
+/// Local rows waiting on the server, as of the last refresh.
+nonisolated struct PendingSnapshot: Equatable, Sendable {
+    var employees = 0
+    var punches = 0
+    var receipts = 0
+    var deletions = 0
+    /// Dirty punches whose employee no longer exists locally. They can
+    /// never satisfy the server's FK, so they are reported here and kept
+    /// out of `total` instead of inflating it forever.
+    var orphanPunches = 0
+    var quarantined = 0
+    var oldestPendingAt: Date?
+    /// Every local row not yet on the server — held, orphaned and waiting
+    /// rows included. This is what the heartbeat's `pending_push` reports.
+    var unsentTotal = 0
 
-nonisolated struct RemoteEmployee: Decodable, Sendable {
-    let id: UUID
-    let rfidTag: String?
-    let firstName: String?
-    let lastName: String?
-    let email: String?
-    let pin: String?
-    let jobTitle: String?
-    let profileRole: String?
-    let isActive: Bool?
-    let createdAt: Date?
-    let updatedAt: Date?
-    let deletedAt: Date?
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case rfidTag = "rfid_tag"
-        case firstName = "first_name"
-        case lastName = "last_name"
-        case email
-        case pin
-        case jobTitle = "job_title"
-        case profileRole = "profile_role"
-        case isActive = "is_active"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
-        case deletedAt = "deleted_at"
-    }
+    /// Rows the next sync will try to upload (excludes held/orphaned rows).
+    var total: Int { employees + punches + receipts + deletions }
 }
 
-nonisolated struct RemotePunch: Decodable, Sendable {
-    let id: UUID
-    let employeeID: UUID?
-    let clockInAt: Date?
-    let clockOutAt: Date?
-    let wasForcedOut: Bool?
-    let shiftRole: String?
-    let scheduledClasses: Int?
-    let actualClassesTaught: Int?
-    let source: String?
-    let note: String?
-    let updatedAt: Date?
-    let deletedAt: Date?
+/// What one sync run did. Kept for the admin screen and the self-test.
+nonisolated struct RunReport: Sendable {
+    var startedAt: Date
+    var finishedAt: Date?
+    var manual: Bool
+    var failures: [StageFailure] = []
+    var offline = false
+    var authFailed = false
+    var interrupted = false
+    /// Sign-in could not complete for a non-credential reason (e.g. 5xx).
+    var blocked = false
+    var outcome: RunOutcome = .ok
+    var pushed = 0
+    var pulled = 0
+    var modelWrites = 0
+    var deferred = 0
+    var unreadableRows = 0
+    /// Pulled rows not applied because the local copy has unsent work.
+    var keptLocal = 0
+    /// Dirty punches held back because their employee isn't on the server yet.
+    var waitingOnEmployee = 0
+    /// Rows a push stage ran out of isolation budget for (retried next run).
+    var unresolvedRows = 0
+    var releasedEmployees = 0
+    var newlyQuarantined = 0
+    var released = 0
+    var heartbeatSent = false
 
-    enum CodingKeys: String, CodingKey {
-        case id
-        case employeeID = "employee_id"
-        case clockInAt = "clock_in_at"
-        case clockOutAt = "clock_out_at"
-        case wasForcedOut = "was_forced_out"
-        case shiftRole = "shift_role"
-        case scheduledClasses = "scheduled_classes"
-        case actualClassesTaught = "actual_classes_taught"
-        case source
-        case note
-        case updatedAt = "updated_at"
-        case deletedAt = "deleted_at"
-    }
+    /// Stops the remaining stages (no network / no valid session).
+    var halted: Bool { offline || authFailed || interrupted || blocked }
 }
 
-nonisolated struct RemoteMessage: Decodable, Sendable {
-    let id: UUID
-    let title: String?
-    let body: String?
-    let audience: String?
-    let employeeID: UUID?
-    let startsOn: Date?
-    let endsOn: Date?
-    let isActive: Bool?
-    let sortOrder: Int?
+/// Everything the engine talks to. `live()` is the production wiring; the
+/// DEBUG self-test builds a sandboxed one with a fake transport.
+struct SyncDependencies {
+    var api: SupabaseAPI
+    var credentials: CredentialStore
+    var state: SyncStateStore
+    var kioskID: String
+    var settings: UserDefaults
+    var monitorsConnectivity: Bool
+    var usesBackgroundTasks: Bool
 
-    enum CodingKeys: String, CodingKey {
-        case id
-        case title
-        case body
-        case audience
-        case employeeID = "employee_id"
-        case startsOn = "starts_on"
-        case endsOn = "ends_on"
-        case isActive = "is_active"
-        case sortOrder = "sort_order"
-    }
-}
-
-// MARK: - Outbound rows
-
-nonisolated struct EmployeePush: Encodable, Sendable {
-    let id: UUID
-    let rfidTag: String
-    let firstName: String
-    let lastName: String
-    let email: String
-    let pin: String
-    let jobTitle: String
-    let profileRole: String
-    let isActive: Bool
-    let createdAt: Date
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case rfidTag = "rfid_tag"
-        case firstName = "first_name"
-        case lastName = "last_name"
-        case email
-        case pin
-        case jobTitle = "job_title"
-        case profileRole = "profile_role"
-        case isActive = "is_active"
-        case createdAt = "created_at"
-    }
-}
-
-nonisolated struct PunchPush: Encodable, Sendable {
-    let id: UUID
-    let employeeID: UUID
-    let clockInAt: Date
-    let clockOutAt: Date?
-    let wasForcedOut: Bool
-    let shiftRole: String
-    let scheduledClasses: Int
-    let actualClassesTaught: Int
-    let source: String
-    let note: String
-    let createdAt: Date
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case employeeID = "employee_id"
-        case clockInAt = "clock_in_at"
-        case clockOutAt = "clock_out_at"
-        case wasForcedOut = "was_forced_out"
-        case shiftRole = "shift_role"
-        case scheduledClasses = "scheduled_classes"
-        case actualClassesTaught = "actual_classes_taught"
-        case source
-        case note
-        case createdAt = "created_at"
-    }
-
-    /// Hand-written so `clock_out_at` is emitted as an explicit `null`
-    /// rather than omitted. A merge-duplicates upsert only writes the
-    /// columns present in the payload, so relying on the synthesized
-    /// `encodeIfPresent` would make "admin re-opened this shift" silently
-    /// un-pushable.
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(employeeID, forKey: .employeeID)
-        try container.encode(clockInAt, forKey: .clockInAt)
-        try container.encode(clockOutAt, forKey: .clockOutAt)
-        try container.encode(wasForcedOut, forKey: .wasForcedOut)
-        try container.encode(shiftRole, forKey: .shiftRole)
-        try container.encode(scheduledClasses, forKey: .scheduledClasses)
-        try container.encode(actualClassesTaught, forKey: .actualClassesTaught)
-        try container.encode(source, forKey: .source)
-        try container.encode(note, forKey: .note)
-        try container.encode(createdAt, forKey: .createdAt)
-    }
-}
-
-nonisolated struct ReceiptPush: Encodable, Sendable {
-    let id: UUID
-    let messageID: UUID
-    let employeeID: UUID
-    let punchID: UUID?
-    let seenAt: Date
-    let acknowledgedAt: Date?
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case messageID = "message_id"
-        case employeeID = "employee_id"
-        case punchID = "punch_id"
-        case seenAt = "seen_at"
-        case acknowledgedAt = "acknowledged_at"
-    }
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(messageID, forKey: .messageID)
-        try container.encode(employeeID, forKey: .employeeID)
-        try container.encode(punchID, forKey: .punchID)
-        try container.encode(seenAt, forKey: .seenAt)
-        // Written unconditionally (null included) rather than
-        // `encodeIfPresent`: the push is a whole-row upsert, so omitting the
-        // key on a not-yet-acknowledged receipt would leave whatever the
-        // server already had in that column.
-        try container.encode(acknowledgedAt, forKey: .acknowledgedAt)
-    }
-}
-
-nonisolated struct TombstonePush: Encodable, Sendable {
-    let deletedAt: Date
-
-    enum CodingKeys: String, CodingKey {
-        case deletedAt = "deleted_at"
-    }
-}
-
-nonisolated struct KioskStatusPush: Encodable, Sendable {
-    let id: String
-    let lastSeenAt: Date
-    let appVersion: String
-    let pendingPush: Int
-    let detail: Detail
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case lastSeenAt = "last_seen_at"
-        case appVersion = "app_version"
-        case pendingPush = "pending_push"
-        case detail
-    }
-
-    nonisolated struct Detail: Encodable, Sendable {
-        let employees: Int
-        let punches: Int
-        let receipts: Int
-        let deletions: Int
-        let lastError: String?
-
-        enum CodingKeys: String, CodingKey {
-            case employees
-            case punches
-            case receipts
-            case deletions
-            case lastError = "last_error"
-        }
+    static func live() -> SyncDependencies {
+        // Order matters: the kiosk id must be decided from the *pre-existing*
+        // install state, before anything below could store a credential.
+        let kioskID = SupabaseConfig.kioskID
+        CredentialStore.live.migrateFromUserDefaults()
+        return SyncDependencies(
+            api: SupabaseAPI(),
+            credentials: .live,
+            state: SyncStateStore(),
+            kioskID: kioskID,
+            settings: .standard,
+            monitorsConnectivity: true,
+            usesBackgroundTasks: true
+        )
     }
 }
 
@@ -257,112 +124,169 @@ nonisolated struct KioskStatusPush: Encodable, Sendable {
 /// and Supabase.
 ///
 /// Design rule that everything else follows from: **the kiosk must work
-/// perfectly with no network at all.** Sync is therefore never on the
-/// critical path of a punch — it is fired and forgotten after the punch has
-/// already been committed locally, any thrown error aborts the run without
-/// touching a dirty flag, and the next trigger simply tries again.
+/// perfectly with no network at all.** Sync is never on the critical path
+/// of a punch. Each run is push (deletions → employees → punches →
+/// receipts → held-row retry) then pull (employees, punches, messages) then
+/// a heartbeat, and each stage is isolated: one failing stage is recorded
+/// and the rest still run, a single bad row is quarantined instead of
+/// blocking its batch, and the heartbeat reports the truth either way.
 @Observable
 @MainActor
 final class SyncEngine {
 
-    // MARK: Published state (admin Cloud Sync screen)
+    // MARK: Health (bind indicators to this)
+
+    private(set) var health = SyncHealth(state: .notConfigured, pendingCount: 0, lastSuccessAt: nil, message: "")
+
+    // MARK: Admin-facing state
 
     private(set) var isSyncing = false
-    private(set) var lastSyncAt: Date?
-    private(set) var lastError: String?
     private(set) var isSignedIn = false
-    private(set) var lastPulledCount = 0
-    private(set) var lastPushedCount = 0
+    private(set) var isConfigured: Bool
+    private(set) var isOnline = true
+    private(set) var pending = PendingSnapshot()
+    private(set) var lastRun: RunReport?
+    /// Result of the last explicit "Save & Sign In" — separate from sync
+    /// errors so a typo never paints the whole kiosk as broken.
+    private(set) var signInError: String?
+    private(set) var countsError: String?
+    private(set) var authRetryAfter: Date?
+    private(set) var authFailureCount = 0
+    private(set) var deviceLabel: String
+    let kioskID: String
 
-    private(set) var pendingEmployees = 0
-    private(set) var pendingPunches = 0
-    private(set) var pendingReceipts = 0
-    private(set) var pendingDeletions = 0
+    /// Persisted bookkeeping (watermarks, quarantine, conflicts, skipped rows,
+    /// last success…). Observable through the store.
+    var persisted: PersistedSyncState { store.state }
 
-    var pendingTotal: Int {
-        pendingEmployees + pendingPunches + pendingReceipts + pendingDeletions
+    var pendingEmployees: Int { pending.employees }
+    var pendingPunches: Int { pending.punches }
+    var pendingReceipts: Int { pending.receipts }
+    var pendingDeletions: Int { pending.deletions }
+    var pendingTotal: Int { pending.total }
+    var lastSyncAt: Date? { store.state.lastSuccessAt }
+    var lastAttemptAt: Date? { store.state.lastAttemptAt }
+    /// First failure of the most recent run that had one (nil after a clean run).
+    var lastError: String? { store.state.lastFailures.first?.message }
+    var accountEmail: String { credentials.email }
+    var lastPulledCount: Int { lastRun?.pulled ?? 0 }
+    var lastPushedCount: Int { lastRun?.pushed ?? 0 }
+    var isAuthCoolingDown: Bool {
+        guard let authRetryAfter else { return false }
+        return Date() < authRetryAfter
     }
+    var passwordStorage: CredentialLocation { credentials.location(of: .password) }
 
-    var isConfigured: Bool { SupabaseConfig.isConfigured }
-    var accountEmail: String { SupabaseConfig.deviceEmail }
+    // MARK: Tunables
+
+    /// Minimum spacing between the automatic triggers (returning to Idle).
+    nonisolated static let debounceInterval: TimeInterval = 10
+    /// Background cadence while the kiosk sits on the Idle screen.
+    nonisolated static let idlePollInterval: TimeInterval = 180
+    nonisolated static let sceneActiveDebounce: TimeInterval = 5
+    /// Back-to-back runs allowed when requests keep arriving mid-run.
+    static let maxChainedRuns = 3
+    private static let authBackoffBase: TimeInterval = 60
+    private static let authBackoffCap: TimeInterval = 1800
+    /// Uploads older than this flip health to "needs attention".
+    static let stalePendingThreshold: TimeInterval = 6 * 3600
 
     // MARK: Internals
 
-    /// Rows per PostgREST request. Large enough that a season of history
-    /// uploads in a handful of round trips, small enough that a dropped
-    /// connection only costs one batch.
-    private static let batchSize = 200
+    @ObservationIgnored let context: ModelContext
+    @ObservationIgnored let api: SupabaseAPI
+    @ObservationIgnored let credentials: CredentialStore
+    @ObservationIgnored let store: SyncStateStore
+    @ObservationIgnored private let settings: UserDefaults
+    @ObservationIgnored private let usesBackgroundTasks: Bool
+    @ObservationIgnored private var connectivity: ConnectivityMonitor?
 
-    /// Minimum spacing between the automatic triggers (returning to Idle,
-    /// finishing a punch). Prevents an admin bouncing around the dashboard
-    /// from firing a request per tap. `nonisolated` so it can be used as a
-    /// default argument, which is evaluated at the call site.
-    nonisolated static let debounceInterval: TimeInterval = 10
+    @ObservationIgnored private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var rerunRequested = false
+    @ObservationIgnored private var rerunManual = false
+    @ObservationIgnored private var idleTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var lastTriggerAt: Date?
+    @ObservationIgnored private var lastOfflineProbeAt: Date?
 
-    /// Background cadence while the kiosk sits on the Idle screen.
-    nonisolated static let idlePollInterval: TimeInterval = 180
+    /// Per-run scratch, reset at the start of each run.
+    @ObservationIgnored var report = RunReport(startedAt: .distantPast, manual: false)
+    /// Quarantine entries created during the current run (not retried in it).
+    @ObservationIgnored var quarantinedThisRun: Set<String> = []
+    /// Skipped-row entries already counted during the current run.
+    @ObservationIgnored var skippedSeenThisRun: Set<String> = []
 
-    /// First back-off after a rejected sign-in, and the ceiling it doubles
-    /// up to. A wrong stored password would otherwise hit GoTrue on every
-    /// single punch, every return to Idle, and every idle poll — which is
-    /// both useless and a good way to get the project rate-limited.
-    private static let authBackoffBase: TimeInterval = 60
-    private static let authBackoffCap: TimeInterval = 1800
+    convenience init(container: ModelContainer) {
+        self.init(container: container, dependencies: .live())
+    }
 
-    /// How many consecutive route-level 404s a tombstone survives before it
-    /// is written off as un-deliverable.
-    private static let maxDeletionAttempts = 3
-
-    /// Rows merged between cooperative yields during a pull. The very first
-    /// sync merges the studio's entire history on the main actor; without a
-    /// breather the kiosk would appear frozen for the duration.
-    private static let mergeYieldStride = 200
-
-    private let context: ModelContext
-    private let api = SupabaseAPI()
-    private var isRunning = false
-    private var lastAttemptAt: Date?
-    private var idleTask: Task<Void, Never>?
-
-    private var authFailureCount = 0
-    private var authRetryAfter: Date?
-
-    init(container: ModelContainer) {
+    init(container: ModelContainer, dependencies: SyncDependencies) {
         // The main context is deliberate: views observe it through @Query,
-        // so a pull lands on screen without any extra plumbing.
-        self.context = container.mainContext
+        // so a pull lands on screen without any extra plumbing. Merges
+        // yield every few dozen rows to keep the UI responsive.
+        context = container.mainContext
+        api = dependencies.api
+        credentials = dependencies.credentials
+        store = dependencies.state
+        settings = dependencies.settings
+        usesBackgroundTasks = dependencies.usesBackgroundTasks
+        kioskID = dependencies.kioskID
+        isConfigured = dependencies.credentials.isConfigured
+        deviceLabel = dependencies.settings.string(forKey: KioskIdentity.labelKey) ?? ""
+
+        if dependencies.monitorsConnectivity {
+            let monitor = ConnectivityMonitor()
+            monitor.onChange = { [weak self] online in self?.connectivityChanged(online) }
+            monitor.start()
+            connectivity = monitor
+        }
+        // Launch safety net for the derived clocked-in flag (cheap; see
+        // `reconcileClockedInFlags`).
+        do {
+            try reconcileClockedInFlags()
+        } catch {
+            countsError = "Could not check clocked-in status: \(describe(error))"
+        }
         refreshPendingCounts()
     }
 
     // MARK: - Triggers
 
-    /// Fire-and-forget entry point for the automatic triggers. Silently
-    /// no-ops when a sync ran recently or none is configured.
+    /// Debounced trigger (returning to Idle, idle poll). A request that
+    /// arrives while a run is in flight is never dropped — it schedules one
+    /// follow-up run.
     func requestSync(minInterval: TimeInterval = SyncEngine.debounceInterval) {
-        guard isConfigured, !isAuthCoolingDown else { return }
-        if let lastAttemptAt, Date().timeIntervalSince(lastAttemptAt) < minInterval { return }
-        Task { await syncNow() }
+        trigger(minInterval: minInterval, manual: false)
     }
 
-    /// Immediate, un-debounced trigger used right after a punch is
-    /// committed — a punch is exactly the event the office cares about
-    /// seeing promptly.
+    /// Immediate trigger right after a punch is committed.
     func syncAfterPunch() {
-        guard isConfigured, !isAuthCoolingDown else { return }
-        Task { await syncNow() }
+        trigger(minInterval: 0, manual: false)
     }
 
-    /// Starts the slow background poll. Called when the Idle screen appears
-    /// so a kiosk nobody touches all afternoon still picks up portal edits.
+    /// Scene became active (iPad woke, app returned to the foreground).
+    func sceneDidBecomeActive() {
+        trigger(minInterval: Self.sceneActiveDebounce, manual: false)
+    }
+
+    /// Manual run from the admin screen: bypasses debounce, auth back-off
+    /// and the offline short-circuit, and retries held (quarantined) rows
+    /// immediately. Returns when the run (and any chained run) finishes.
+    func syncNow() async {
+        trigger(minInterval: 0, manual: true)
+        await runTask?.value
+    }
+
+    /// Starts the slow background poll while the Idle screen is visible.
+    /// The poll only *requests* runs; the engine owns the run task, so
+    /// leaving Idle (which cancels the poll) can never cancel an upload.
     func startIdlePolling() {
         guard idleTask == nil else { return }
         idleTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(SyncEngine.idlePollInterval))
                 if Task.isCancelled { return }
-                guard let self else { return }
-                if self.isAuthCoolingDown { continue }
-                await self.syncNow()
+                self?.trigger(minInterval: SyncEngine.idlePollInterval / 2, manual: false, probeIfOffline: true)
             }
         }
     }
@@ -372,50 +296,148 @@ final class SyncEngine {
         idleTask = nil
     }
 
-    /// Saves the credentials typed on the admin screen and immediately
-    /// proves them, so a typo surfaces on the spot.
-    ///
-    /// Verify first, persist second: a mistyped password must not overwrite
-    /// the working one that is currently keeping the kiosk in sync. On
-    /// failure both the stored credentials and the live session are left
-    /// exactly as they were and the error goes to the admin screen.
+    /// How often the idle poll still tries while NWPathMonitor reports
+    /// offline, in case the monitor is wrong (captive Wi-Fi, stale path).
+    static let offlineProbeInterval: TimeInterval = 600
+
+    private func trigger(minInterval: TimeInterval, manual: Bool, probeIfOffline: Bool = false) {
+        // Re-read every time: credentials can change (sign-in, reinstall)
+        // after the engine was created.
+        let configured = credentials.isConfigured
+        if configured != isConfigured { isConfigured = configured }
+        guard isConfigured else {
+            refreshPendingCounts()
+            return
+        }
+        if !manual {
+            guard !isAuthCoolingDown else { return }
+            if !isOnline {
+                let probeDue = probeIfOffline
+                    && Date().timeIntervalSince(lastOfflineProbeAt ?? .distantPast) >= Self.offlineProbeInterval
+                guard probeDue else {
+                    updateHealth()
+                    return
+                }
+                lastOfflineProbeAt = Date()
+            }
+        }
+        if runTask != nil {
+            // A debounced request that lands within its debounce window of
+            // the run already in flight is covered by that run (e.g. launch
+            // + scene-active). Anything else — a punch, a manual tap, a
+            // request after the window — schedules exactly one follow-up.
+            if !manual, minInterval > 0, let lastTriggerAt,
+               Date().timeIntervalSince(lastTriggerAt) < minInterval {
+                return
+            }
+            rerunRequested = true
+            rerunManual = rerunManual || manual
+            return
+        }
+        if !manual, let lastTriggerAt, Date().timeIntervalSince(lastTriggerAt) < minInterval { return }
+        startRunLoop(manual: manual)
+    }
+
+    private func startRunLoop(manual: Bool) {
+        lastTriggerAt = Date()
+        beginBackgroundTask()
+        runTask = Task { [weak self] in
+            await self?.runLoop(manual: manual)
+        }
+    }
+
+    private func runLoop(manual: Bool) async {
+        var manual = manual
+        var passes = 0
+        repeat {
+            rerunRequested = false
+            await performRun(manual: manual)
+            manual = rerunManual
+            rerunManual = false
+            passes += 1
+        } while rerunRequested && passes < Self.maxChainedRuns && !Task.isCancelled
+            && lastRun?.outcome != .offline && !(lastRun?.authFailed ?? false)
+        rerunRequested = false
+        runTask = nil
+        endBackgroundTask()
+    }
+
+    private func connectivityChanged(_ online: Bool) {
+        isOnline = online
+        updateHealth()
+        guard online else { return }
+        // Give DHCP/DNS a moment after the path flips to satisfied.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.trigger(minInterval: 0, manual: false)
+        }
+    }
+
+    // MARK: - Background execution
+
+    /// Wraps each run so a punch upload can finish if the iPad locks or the
+    /// app is backgrounded mid-request.
+    private func beginBackgroundTask() {
+        guard usesBackgroundTasks, backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "LSP cloud sync") { [weak self] in
+            MainActor.assumeIsolated {
+                // Out of background time: stop cleanly. Dirty flags are only
+                // cleared after a confirmed upload, so nothing is lost.
+                self?.runTask?.cancel()
+                self?.endBackgroundTask()
+            }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: - Credentials & settings
+
+    /// Verifies the typed credentials and, only if they work, persists them.
+    /// A typo never touches the working session, the stored password, or
+    /// the auth back-off; it only sets `signInError`.
     func signIn(email: String, password: String) async {
         let trimmed = email.trimmingCharacters(in: .whitespaces)
-
-        // A different credential pair is a fresh start: the back-off exists
-        // to stop a *known-bad* stored password from hammering GoTrue, not
-        // to punish an admin who is actively fixing it.
-        if trimmed != SupabaseConfig.deviceEmail || password != SupabaseConfig.devicePassword {
-            clearAuthBackoff()
-        }
-
+        signInError = nil
         do {
             try await api.signIn(email: trimmed, password: password)
-            SupabaseConfig.deviceEmail = trimmed
-            SupabaseConfig.devicePassword = password
+            isConfigured = credentials.isConfigured
             isSignedIn = true
-            lastError = nil
-            // New credentials deserve a clean slate — the admin is standing
-            // right there and shouldn't wait out a back-off from the old
-            // password.
             clearAuthBackoff()
+            updateHealth()
             await syncNow()
         } catch {
-            isSignedIn = false
-            lastError = describe(error)
-            if case SupabaseError.unauthorized = error { noteAuthFailure() }
+            signInError = describe(error)
+            updateHealth()
         }
+    }
+
+    func setDeviceLabel(_ label: String) {
+        let trimmed = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard trimmed != deviceLabel else { return }
+        deviceLabel = trimmed
+        settings.set(trimmed, forKey: KioskIdentity.labelKey)
+        requestSync(minInterval: 0)
+    }
+
+    /// "Re-download everything": forgets the pull watermarks (and skipped-row
+    /// bookkeeping) so the next run re-reads every table from the start.
+    /// Non-destructive: locally dirty rows win last-write-wins exactly as on
+    /// a normal pull, unchanged rows are not rewritten, and nothing local is
+    /// deleted except rows the server has tombstoned.
+    func resetPullWatermarks() async {
+        store.update { state in
+            state.watermarks = [:]
+            state.skipped = []
+        }
+        await syncNow()
     }
 
     // MARK: - Auth back-off
-
-    /// True while a recently rejected credential set is serving its
-    /// penalty. Only the automatic triggers consult this — an admin tapping
-    /// "Sync Now" always gets a real attempt.
-    private var isAuthCoolingDown: Bool {
-        guard let authRetryAfter else { return false }
-        return Date() < authRetryAfter
-    }
 
     private func noteAuthFailure() {
         authFailureCount += 1
@@ -433,660 +455,364 @@ final class SyncEngine {
 
     // MARK: - The sync run
 
-    /// One complete push → pull → heartbeat cycle. Re-entrant calls are
-    /// dropped rather than queued: whatever the second caller wanted to
-    /// sync is already covered by the run in flight, or will be by the next
-    /// trigger.
-    ///
-    /// Push runs *before* pull so the server has already seen this device's
-    /// work when the delta comes back — otherwise a pull can hand a local
-    /// row a server timestamp the push then re-sends, and a portal
-    /// tombstone can land on punches that were never uploaded.
-    func syncNow() async {
-        guard !isRunning else { return }
-        guard isConfigured else {
-            refreshPendingCounts()
-            return
+    private func performRun(manual: Bool) async {
+        report = RunReport(startedAt: Date(), manual: manual)
+        quarantinedThisRun = []
+        skippedSeenThisRun = []
+        let baselineFailures = store.state.consecutiveFailures
+        isSyncing = true
+        store.update { $0.lastAttemptAt = self.report.startedAt }
+        updateHealth()
+
+        let authenticated = await stage(.auth) {
+            try await self.api.ensureSignedIn()
+            self.isSignedIn = true
+            self.clearAuthBackoff()
+        }
+        if !authenticated && !report.halted { report.blocked = true }
+
+        // Push. Employees before punches because of the punches' FK; if the
+        // employee upload fails outright, punches/receipts wait a run rather
+        // than being quarantined for an FK the next run will satisfy.
+        await stage(.pushDeletions) { try await self.pushDeletions() }
+        let employeesOK = await stage(.pushEmployees) { try await self.pushEmployees() }
+        if employeesOK {
+            await stage(.pushPunches) { try await self.pushPunches() }
+            await stage(.pushReceipts) { try await self.pushReceipts() }
+            if shouldRetryQuarantine(manual: manual) {
+                await stage(.quarantineRetry) { try await self.retryQuarantine() }
+                // A held employee just reached the server: its punches and
+                // receipts (skipped above) can go up in this same run.
+                if report.releasedEmployees > 0 {
+                    await stage(.pushPunches) { try await self.pushPunches() }
+                    await stage(.pushReceipts) { try await self.pushReceipts() }
+                }
+            }
+        } else if !report.halted {
+            report.failures.append(StageFailure(
+                stage: .pushPunches,
+                message: "Skipped this run because the employee upload failed.",
+                at: Date()
+            ))
         }
 
-        isRunning = true
-        isSyncing = true
-        lastAttemptAt = Date()
+        // Pull. Runs even when a push stage failed.
+        await stage(.pullEmployees) { try await self.pullEmployees() }
+        await stage(.pullPunches) { try await self.pullPunches() }
+        await stage(.pullMessages) { try await self.pullMessages() }
 
+        // Whatever stopped the run (offline mid-pull, a failed stage, an
+        // interruption), the derived clocked-in flag must match the punches
+        // that were actually saved. Purely local, so it runs even halted.
         do {
-            do {
-                try await api.ensureSignedIn()
-            } catch {
-                if case SupabaseError.unauthorized = error { noteAuthFailure() }
-                throw error
-            }
-            isSignedIn = true
-            clearAuthBackoff()
-
-            let pushed = try await push()
-            let highWaterMark = try await pull()
-
-            advanceWatermark(to: highWaterMark)
-            lastPushedCount = pushed
-            lastSyncAt = Date()
-            lastError = nil
-
-            // Last, and deliberately non-fatal. The heartbeat is a status
-            // row the office dashboard reads; a failure to write it says
-            // nothing about whether payroll data made it up, and must not
-            // roll back the watermark or paint the screen red.
-            refreshPendingCounts()
-            try? await sendHeartbeat()
+            try reconcileClockedInFlags()
         } catch {
-            // Dirty flags are intentionally untouched — everything that
-            // failed to reach the server is still queued for the next run.
-            lastError = describe(error)
-            if case SupabaseError.unauthorized = error { isSignedIn = false }
+            report.failures.append(StageFailure(
+                stage: .pullPunches,
+                message: "Could not update clocked-in status: \(describe(error))",
+                at: Date()
+            ))
+        }
+
+        // The run reached the server, so the network works whatever
+        // NWPathMonitor last said (an offline probe that succeeded).
+        if !report.offline && !isOnline && report.failures.allSatisfy({ $0.stage != .auth }) && !report.blocked {
+            isOnline = true
         }
 
         refreshPendingCounts()
+        finalize(baselineFailures: baselineFailures)
+
+        // Heartbeat — also after failed/partial runs, carrying the real
+        // error. Impossible only without network or a session.
+        if !report.halted {
+            let sent = await stage(.heartbeat) { try await self.sendHeartbeat() }
+            report.heartbeatSent = sent
+            if !sent { finalize(baselineFailures: baselineFailures) }
+        }
+
+        report.finishedAt = Date()
+        lastRun = report
         isSyncing = false
-        isRunning = false
+        refreshPendingCounts()
     }
 
-    // MARK: - Pull
-
-    /// Returns the highest server `updated_at` observed, which becomes the
-    /// next watermark.
-    private func pull() async throws -> Date? {
-        let since = SupabaseConfig.pullWatermark
-            .addingTimeInterval(-SupabaseConfig.watermarkSlack)
-        let sinceValue = "gt.\(SupabaseDate.string(from: since))"
-
-        let employees = try await api.fetch(
-            RemoteEmployee.self,
-            table: SupabaseTable.employees,
-            query: [
-                URLQueryItem(name: "select", value: "*"),
-                URLQueryItem(name: "updated_at", value: sinceValue),
-                URLQueryItem(name: "order", value: "updated_at.asc")
-            ]
-        )
-
-        let punches = try await api.fetch(
-            RemotePunch.self,
-            table: SupabaseTable.punches,
-            query: [
-                URLQueryItem(name: "select", value: "*"),
-                URLQueryItem(name: "updated_at", value: sinceValue),
-                URLQueryItem(name: "order", value: "updated_at.asc")
-            ]
-        )
-
-        // Messages are a full snapshot rather than a delta: the set is tiny,
-        // and a wholesale replace is the only way a *deactivated* message
-        // reliably disappears from the check-in screen.
-        let messages = try await api.fetch(
-            RemoteMessage.self,
-            table: SupabaseTable.messages,
-            query: [
-                URLQueryItem(name: "select", value: "*"),
-                URLQueryItem(name: "is_active", value: "eq.true"),
-                URLQueryItem(name: "order", value: "sort_order.asc")
-            ]
-        )
-
-        let touchedEmployees = await merge(employees: employees, punches: punches)
-        replaceMessages(messages)
-        try context.save()
-
-        // Deleted punches only leave the relationship arrays after the save,
-        // so the clocked-in recompute has to run on the far side of it.
-        recomputeClockedIn(for: touchedEmployees)
-        try context.save()
-
-        lastPulledCount = employees.count + punches.count
-
-        let watermarks = employees.compactMap(\.updatedAt) + punches.compactMap(\.updatedAt)
-        return watermarks.max()
-    }
-
-    /// Merges both row sets against one pair of in-memory indexes.
-    ///
-    /// The first sync of an established studio is thousands of rows, and the
-    /// obvious implementation — a `FetchDescriptor` round trip per row —
-    /// turns that bootstrap into a minute-long freeze on the main actor,
-    /// which on a kiosk means a locked-up screen with someone standing in
-    /// front of it. Two bulk fetches plus periodic yields instead.
-    private func merge(employees: [RemoteEmployee], punches: [RemotePunch]) async -> Set<UUID> {
-        guard !employees.isEmpty || !punches.isEmpty else { return [] }
-
-        var employeesByID = employeeIndex()
-        var punchesByID: [UUID: PunchLog] = punches.isEmpty ? [:] : punchIndex()
-        var mergedRows = 0
-
-        await mergeEmployees(
-            employees,
-            employeesByID: &employeesByID,
-            punchesByID: &punchesByID,
-            mergedRows: &mergedRows
-        )
-        return await mergePunches(
-            punches,
-            employeesByID: employeesByID,
-            punchesByID: &punchesByID,
-            mergedRows: &mergedRows
-        )
-    }
-
-    private func employeeIndex() -> [UUID: Employee] {
-        let rows = (try? context.fetch(FetchDescriptor<Employee>())) ?? []
-        return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private func punchIndex() -> [UUID: PunchLog] {
-        let rows = (try? context.fetch(FetchDescriptor<PunchLog>())) ?? []
-        return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private func mergeEmployees(
-        _ rows: [RemoteEmployee],
-        employeesByID: inout [UUID: Employee],
-        punchesByID: inout [UUID: PunchLog],
-        mergedRows: inout Int
-    ) async {
-        for row in rows {
-            mergedRows += 1
-            if mergedRows % Self.mergeYieldStride == 0 { await Task.yield() }
-
-            let local = employeesByID[row.id]
-
-            if row.deletedAt != nil {
-                if let local {
-                    // Deleting the employee cascades to every punch they own.
-                    // If the employee or any of those punches still owes the
-                    // server a push, the tombstone waits for the next run —
-                    // destroying a shift that was never uploaded is
-                    // unrecoverable, and deferring costs one cycle.
-                    if local.needsSync || local.punchLogs.contains(where: { $0.needsSync }) { continue }
-                    let photo = local.photoFileName
-                    for log in local.punchLogs { punchesByID.removeValue(forKey: log.id) }
-                    employeesByID.removeValue(forKey: row.id)
-                    context.delete(local)
-                    // No PendingDeletion here: the server already knows.
-                    if !photo.isEmpty { PhotoStorage.delete(fileName: photo) }
-                }
-                continue
-            }
-
-            guard let remoteUpdatedAt = row.updatedAt else { continue }
-
-            if let local {
-                // A locally dirty row only yields to a strictly newer server
-                // write; otherwise we keep ours and it wins on the push.
-                if local.needsSync, remoteUpdatedAt <= local.updatedAt { continue }
-                apply(row, to: local, updatedAt: remoteUpdatedAt)
-            } else {
-                let employee = Employee(
-                    rfidTag: newTag(from: row.rfidTag),
-                    firstName: row.firstName ?? "",
-                    lastName: row.lastName ?? "",
-                    email: row.email ?? "",
-                    photoFileName: "",
-                    pin: row.pin ?? "",
-                    role: row.jobTitle ?? "",
-                    isActive: row.isActive ?? true,
-                    profileRole: EmployeeRole(rawValue: row.profileRole ?? "") ?? .instructor
-                )
-                employee.id = row.id
-                employee.createdAt = row.createdAt ?? Date()
-                employee.updatedAt = remoteUpdatedAt
-                employee.needsSync = false
-                context.insert(employee)
-                employeesByID[row.id] = employee
-            }
-        }
-    }
-
-    private func apply(_ row: RemoteEmployee, to employee: Employee, updatedAt: Date) {
-        var rejectedRemoteTag = false
-        if let tag = row.rfidTag {
-            let resolution = resolvedTag(tag, for: employee)
-            employee.rfidTag = resolution.tag
-            rejectedRemoteTag = resolution.rejectedRemote
-        }
-        if let value = row.firstName { employee.firstName = value }
-        if let value = row.lastName { employee.lastName = value }
-        if let value = row.email { employee.email = value }
-        if let value = row.pin { employee.pin = value }
-        if let value = row.jobTitle { employee.role = value }
-        if let raw = row.profileRole, let role = EmployeeRole(rawValue: raw) {
-            employee.profileRoleRaw = role.rawValue
-        }
-        if let value = row.isActive { employee.isActive = value }
-        if let value = row.createdAt { employee.createdAt = value }
-        employee.updatedAt = updatedAt
-        // Normally the row is now a faithful copy of the server's and can be
-        // marked clean. The exception is a rejected card number: the kiosk
-        // kept its own tag, so the row is genuinely divergent and has to stay
-        // queued or the two sides never reconcile.
-        employee.needsSync = rejectedRemoteTag
-    }
-
-    /// The local schema requires a unique, non-empty RFID tag; the server's
-    /// does not. An employee the portal created but hasn't handed a card to
-    /// gets a `PENDING:` placeholder, which drops them straight into the
-    /// existing bulk-onboarding queue with no special-casing anywhere else.
-    private func newTag(from remote: String?) -> String {
-        let trimmed = (remote ?? "").trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return Employee.makePendingTag() }
-        // Two rows claiming one card would trip the unique constraint and
-        // fail the entire save, taking the rest of the pull with it.
-        if EmployeeLookup.byRFID(trimmed, in: context) != nil {
-            return Employee.makePendingTag()
-        }
-        return trimmed
-    }
-
-    /// `rejectedRemote` is true only when a *usable* remote tag was thrown
-    /// away because another local employee already holds it — the one case
-    /// where the local row is knowingly out of step with the server.
-    private func resolvedTag(
-        _ remote: String,
-        for employee: Employee
-    ) -> (tag: String, rejectedRemote: Bool) {
-        let trimmed = remote.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return (employee.rfidTag, false) }
-        guard trimmed != employee.rfidTag else { return (trimmed, false) }
-        if let conflict = EmployeeLookup.byRFID(trimmed, in: context), conflict.id != employee.id {
-            // Keep what the kiosk has and let a human untangle it — losing
-            // the whole pull over a duplicated card is far worse.
-            return (employee.rfidTag, true)
-        }
-        return (trimmed, false)
-    }
-
-    /// Returns the IDs of every employee whose punch set changed, so their
-    /// `isCurrentlyClockedIn` flag can be recomputed afterwards.
-    private func mergePunches(
-        _ rows: [RemotePunch],
-        employeesByID: [UUID: Employee],
-        punchesByID: inout [UUID: PunchLog],
-        mergedRows: inout Int
-    ) async -> Set<UUID> {
-        var touched: Set<UUID> = []
-
-        for row in rows {
-            mergedRows += 1
-            if mergedRows % Self.mergeYieldStride == 0 { await Task.yield() }
-
-            let local = punchesByID[row.id]
-
-            if row.deletedAt != nil {
-                if let local {
-                    if let id = local.employee?.id { touched.insert(id) }
-                    punchesByID.removeValue(forKey: row.id)
-                    context.delete(local)
-                }
-                continue
-            }
-
-            guard let remoteUpdatedAt = row.updatedAt, let clockIn = row.clockInAt else { continue }
-
-            if let local {
-                if local.needsSync, remoteUpdatedAt <= local.updatedAt { continue }
-                if let employeeID = row.employeeID, local.employee?.id != employeeID {
-                    if let owner = employeesByID[employeeID] {
-                        if let previous = local.employee?.id { touched.insert(previous) }
-                        local.employee = owner
-                    }
-                }
-                apply(row, to: local, clockIn: clockIn, updatedAt: remoteUpdatedAt)
-                if let id = local.employee?.id { touched.insert(id) }
-            } else {
-                // A punch whose employee hasn't been pulled yet is skipped,
-                // not invented: the next sync (which will have pulled the
-                // employee) picks it up.
-                guard let employeeID = row.employeeID,
-                      let owner = employeesByID[employeeID] else { continue }
-                let log = PunchLog(employee: owner, clockInTime: clockIn)
-                log.id = row.id
-                apply(row, to: log, clockIn: clockIn, updatedAt: remoteUpdatedAt)
-                context.insert(log)
-                punchesByID[row.id] = log
-                touched.insert(owner.id)
-            }
-        }
-
-        return touched
-    }
-
-    private func apply(_ row: RemotePunch, to log: PunchLog, clockIn: Date, updatedAt: Date) {
-        log.clockInTime = clockIn
-        log.clockOutTime = row.clockOutAt
-        log.wasForcedOut = row.wasForcedOut ?? false
-        if let raw = row.shiftRole, let role = ShiftRole(rawValue: raw) {
-            log.shiftRoleRaw = role.rawValue
-        }
-        log.scheduledClasses = row.scheduledClasses ?? 0
-        log.actualClassesTaught = row.actualClassesTaught ?? 0
-        if let source = row.source, !source.isEmpty { log.originSource = source }
-        log.note = row.note ?? ""
-        log.updatedAt = updatedAt
-        log.needsSync = false
-    }
-
-    private func recomputeClockedIn(for employeeIDs: Set<UUID>) {
-        guard !employeeIDs.isEmpty else { return }
-        // Re-indexed rather than reusing the merge index: this runs on the
-        // far side of a save, so anything the merge deleted is genuinely
-        // gone and must not be touched again.
-        let employeesByID = employeeIndex()
-        for id in employeeIDs {
-            guard let employee = employeesByID[id] else { continue }
-            let hasOpenShift = employee.punchLogs.contains { $0.isOpen }
-            // Purely local bookkeeping — no column for it on the server, so
-            // deliberately not marked dirty.
-            if employee.isCurrentlyClockedIn != hasOpenShift {
-                employee.isCurrentlyClockedIn = hasOpenShift
-            }
-        }
-    }
-
-    private func replaceMessages(_ rows: [RemoteMessage]) {
-        let cached = (try? context.fetch(FetchDescriptor<KioskMessage>())) ?? []
-        for message in cached { context.delete(message) }
-
-        for row in rows {
-            guard row.isActive ?? true else { continue }
-            context.insert(
-                KioskMessage(
-                    id: row.id,
-                    title: row.title ?? "",
-                    body: row.body ?? "",
-                    audience: MessageAudience(rawValue: row.audience ?? "") ?? .all,
-                    targetEmployeeID: row.employeeID,
-                    startsOn: row.startsOn,
-                    endsOn: row.endsOn,
-                    isActive: true,
-                    sortOrder: row.sortOrder ?? 0
-                )
-            )
-        }
-    }
-
-    // MARK: - Push
-
-    private func push() async throws -> Int {
-        // Deletions first so a tombstone can't be undone by a stale upsert,
-        // then employees before punches because of the punches' FK.
-        var total = try await pushDeletions()
-        total += try await pushEmployees()
-        total += try await pushPunches()
-        total += try await pushReceipts()
-        return total
-    }
-
-    private func pushDeletions() async throws -> Int {
-        let queued = (try? context.fetch(
-            FetchDescriptor<PendingDeletion>(sortBy: [SortDescriptor(\.queuedAt)])
-        )) ?? []
-        guard !queued.isEmpty else { return 0 }
-
-        var pushed = 0
-        let stamp = TombstonePush(deletedAt: Date())
-        for item in queued {
-            let table = item.kind == .employee ? SupabaseTable.employees : SupabaseTable.punches
-            do {
-                try await api.patch(
-                    table: table,
-                    filter: [URLQueryItem(name: "id", value: "eq.\(item.entityID.uuidString.lowercased())")],
-                    payload: stamp
-                )
-            } catch SupabaseError.http(let status, _) where status == 404 {
-                // Route-level 404 — the *table* looked missing, not the row.
-                // (A PATCH that simply matches no rows returns 204, so a
-                // never-uploaded row is already the success case above.)
-                // PostgREST answers this way for a few seconds after a
-                // schema deploy while its cache is cold, so dropping the
-                // tombstone on the first one would leave a shift the admin
-                // deleted alive on the server forever. Retry a couple of
-                // runs, then write it off — deletions run ahead of every
-                // other push and one that can never succeed must not block
-                // payroll data from uploading.
-                item.failedAttempts += 1
-                if item.failedAttempts < Self.maxDeletionAttempts {
-                    try context.save()
-                    continue
-                }
-                context.delete(item)
-                try context.save()
-                continue
-            }
-            context.delete(item)
-            try context.save()
-            pushed += 1
-        }
-        return pushed
-    }
-
-    private func pushEmployees() async throws -> Int {
-        let dirty = (try? context.fetch(
-            FetchDescriptor<Employee>(predicate: #Predicate { $0.needsSync == true })
-        )) ?? []
-        guard !dirty.isEmpty else { return 0 }
-
-        var pushed = 0
-        for batch in chunk(dirty) {
-            // Snapshot the stamps we are about to declare uploaded. An admin
-            // saving an edit while the request is in flight re-stamps the
-            // row, and clearing the flag unconditionally afterwards would
-            // strand that edit on the iPad forever.
-            let stamps = batch.map(\.updatedAt)
-            let rows = batch.map { employee in
-                EmployeePush(
-                    id: employee.id,
-                    // `PENDING:` placeholders travel through verbatim so the
-                    // portal can see who still needs a card handed to them.
-                    rfidTag: employee.rfidTag,
-                    firstName: employee.firstName,
-                    lastName: employee.lastName,
-                    email: employee.email,
-                    pin: employee.pin,
-                    jobTitle: employee.role,
-                    profileRole: employee.profileRoleRaw,
-                    isActive: employee.isActive,
-                    createdAt: employee.createdAt
-                )
-            }
-            try await api.upsert(table: SupabaseTable.employees, rows: rows, onConflict: "id")
-            for (employee, stamp) in zip(batch, stamps) where employee.updatedAt == stamp {
-                employee.needsSync = false
-            }
-            try context.save()
-            pushed += batch.count
-        }
-        return pushed
-    }
-
-    private func pushPunches() async throws -> Int {
-        let dirty = (try? context.fetch(
-            FetchDescriptor<PunchLog>(predicate: #Predicate { $0.needsSync == true })
-        )) ?? []
-        // An orphaned punch has no `employee_id` to satisfy the server's
-        // NOT NULL FK; it stays dirty and out of the way rather than
-        // poisoning the batch it happens to land in.
-        let sendable = dirty.filter { $0.employee != nil }
-        guard !sendable.isEmpty else { return 0 }
-
-        var pushed = 0
-        for batch in chunk(sendable) {
-            // See `pushEmployees` — an admin edit landing mid-request must
-            // survive the flag clear that follows.
-            let stamps = batch.map(\.updatedAt)
-            let rows: [PunchPush] = batch.compactMap { log in
-                guard let employeeID = log.employee?.id else { return nil }
-                return PunchPush(
-                    id: log.id,
-                    employeeID: employeeID,
-                    clockInAt: log.clockInTime,
-                    clockOutAt: log.clockOutTime,
-                    wasForcedOut: log.wasForcedOut,
-                    shiftRole: log.shiftRoleRaw,
-                    scheduledClasses: log.scheduledClasses,
-                    actualClassesTaught: log.actualClassesTaught,
-                    source: log.originSource,
-                    note: log.note,
-                    // PunchLog has no separate creation stamp; clock-in is
-                    // the moment the record came into existence, and it is
-                    // stable across re-pushes.
-                    createdAt: log.clockInTime
-                )
-            }
-            try await api.upsert(table: SupabaseTable.punches, rows: rows, onConflict: "id")
-            for (log, stamp) in zip(batch, stamps) where log.updatedAt == stamp {
-                log.needsSync = false
-            }
-            try context.save()
-            pushed += batch.count
-        }
-        return pushed
-    }
-
-    private func pushReceipts() async throws -> Int {
-        let dirty = (try? context.fetch(
-            FetchDescriptor<MessageReceipt>(predicate: #Predicate { $0.needsSync == true })
-        )) ?? []
-        guard !dirty.isEmpty else { return 0 }
-
-        let sendable = pruneOrphanedReceipts(dirty)
-        guard !sendable.isEmpty else { return 0 }
-
-        var pushed = 0
-        for batch in chunk(sendable) {
-            let rows = batch.map { receipt in
-                ReceiptPush(
-                    id: receipt.id,
-                    messageID: receipt.messageID,
-                    employeeID: receipt.employeeID,
-                    punchID: receipt.punchID,
-                    seenAt: receipt.seenAt,
-                    acknowledgedAt: receipt.acknowledgedAt
-                )
-            }
-            // What each row claimed at send time. A receipt is no longer
-            // immutable — tapping "Got it" stamps `acknowledgedAt` and
-            // re-dirties an already-pushed row — so an ack landing while this
-            // request is in flight must not be cleared by the success path
-            // below, or it would never reach the server.
-            let sentAcks = batch.map(\.acknowledgedAt)
-            do {
-                try await api.upsert(table: SupabaseTable.receipts, rows: rows, onConflict: "id")
-            } catch SupabaseError.http(let status, _) where status == 409 {
-                // A conflict the kiosk cannot resolve — almost always an FK
-                // to a message the portal has since hard-deleted. A receipt
-                // is telemetry ("did they see the notice?"); it is never
-                // allowed to wedge the queue that payroll rides on, so the
-                // batch is dropped locally and the run carries on.
-                for receipt in batch { context.delete(receipt) }
-                try context.save()
-                continue
-            }
-            for (receipt, sentAck) in zip(batch, sentAcks) where receipt.acknowledgedAt == sentAck {
-                receipt.needsSync = false
-            }
-            try context.save()
-            pushed += batch.count
-        }
-        return pushed
-    }
-
-    /// Drops receipts that can no longer satisfy the server's foreign keys.
-    ///
-    /// A receipt outlives nothing: deleting the employee (or the punch) it
-    /// points at leaves a row that will be rejected on every run from here
-    /// to the end of time. Employee-orphans are deleted outright; a missing
-    /// punch just loses the optional back-reference.
-    private func pruneOrphanedReceipts(_ receipts: [MessageReceipt]) -> [MessageReceipt] {
-        let employeeIDs = Set(employeeIndex().keys)
-        var changed = false
-
-        let survivors = receipts.filter { receipt in
-            guard employeeIDs.contains(receipt.employeeID) else {
-                context.delete(receipt)
-                changed = true
-                return false
-            }
-            if let punchID = receipt.punchID, punch(withID: punchID) == nil {
-                receipt.punchID = nil
-                changed = true
-            }
+    /// Runs one stage, turning its error into a recorded failure. Returns
+    /// whether it succeeded. Skipped (returns false) once the run is halted.
+    @discardableResult
+    private func stage(_ stage: SyncStage, _ body: () async throws -> Void) async -> Bool {
+        guard !report.halted else { return false }
+        do {
+            try await body()
             return true
+        } catch {
+            record(error, stage: stage)
+            return false
         }
+    }
 
-        if changed { try? context.save() }
-        return survivors
+    private func record(_ error: any Error, stage: SyncStage) {
+        let supabase = error as? SupabaseError
+        if Task.isCancelled {
+            report.interrupted = true
+            report.failures.append(StageFailure(stage: stage, message: "Interrupted before finishing (app suspended).", at: Date()))
+            return
+        }
+        if supabase?.isTransport == true {
+            report.offline = true
+            return
+        }
+        switch supabase {
+        case .unauthorized?:
+            noteAuthFailure()
+            isSignedIn = false
+            report.authFailed = true
+        case .notConfigured?:
+            isSignedIn = false
+            report.authFailed = true
+        default:
+            break
+        }
+        report.failures.append(StageFailure(stage: stage, message: describe(error), at: Date()))
+    }
+
+    /// Computes the outcome and writes it to the persisted state. Called
+    /// before the heartbeat (so the heartbeat reports this run) and again
+    /// if the heartbeat itself fails. Idempotent per run.
+    private func finalize(baselineFailures: Int) {
+        let failures = report.failures
+        let dataStagesOK = failures.allSatisfy { $0.stage == .heartbeat }
+        let outcome: RunOutcome
+        if report.offline {
+            outcome = .offline
+        } else if report.authFailed || report.blocked {
+            outcome = .failed
+        } else if !failures.isEmpty || report.newlyQuarantined > 0 {
+            outcome = .partial
+        } else {
+            outcome = .ok
+        }
+        report.outcome = outcome
+        let now = Date()
+        store.update { state in
+            state.lastOutcome = outcome
+            switch outcome {
+            case .offline:
+                if state.offlineSince == nil { state.offlineSince = now }
+                state.consecutiveFailures = baselineFailures
+            case .ok, .partial, .failed:
+                state.offlineSince = nil
+                if failures.isEmpty {
+                    state.lastFailures = []
+                    state.consecutiveFailures = 0
+                } else {
+                    state.lastFailures = failures
+                    state.consecutiveFailures = baselineFailures + 1
+                }
+                if outcome != .failed && dataStagesOK { state.lastSuccessAt = now }
+            }
+        }
     }
 
     // MARK: - Heartbeat
 
-    /// Status row the office dashboard reads. Built from state that is
-    /// already settled for this run — counts refreshed after the push,
-    /// `lastError` after it has been cleared — so a clean run reports itself
-    /// as clean instead of echoing the previous run's failure.
     private func sendHeartbeat() async throws {
+        let state = store.state
+        let failures = report.failures.filter { $0.stage != .heartbeat }
+        let heldMessage: String? = state.quarantine.isEmpty
+            ? nil
+            : "\(state.quarantine.count) row(s) held back by the server"
+        let failingStage = failures.first?.stage.rawValue
+            ?? state.quarantine.first.map { Self.pushStage(forTable: $0.table).rawValue }
+        let oldestAge = pending.oldestPendingAt.map { max(0, Int(Date().timeIntervalSince($0))) }
+
         let status = KioskStatusPush(
-            id: SupabaseConfig.kioskID,
+            id: kioskID,
             lastSeenAt: Date(),
             appVersion: SupabaseConfig.appVersion,
-            pendingPush: pendingTotal,
+            // Everything not yet uploaded, held/orphaned/waiting rows
+            // included, so the portal never shows 0 while punches are stuck.
+            // The sendable vs held breakdown is in `detail`.
+            pendingPush: pending.unsentTotal,
             detail: KioskStatusPush.Detail(
-                employees: pendingEmployees,
-                punches: pendingPunches,
-                receipts: pendingReceipts,
-                deletions: pendingDeletions,
-                lastError: lastError
+                employees: pending.employees,
+                punches: pending.punches,
+                receipts: pending.receipts,
+                deletions: pending.deletions,
+                lastError: failures.first?.message ?? heldMessage,
+                runOutcome: report.outcome.rawValue,
+                failingStage: failingStage,
+                lastErrorAt: failures.first?.at,
+                consecutiveFailures: state.consecutiveFailures,
+                lastSuccessAt: state.lastSuccessAt,
+                oldestPendingAt: pending.oldestPendingAt,
+                oldestPendingAgeSeconds: oldestAge,
+                orphanPunches: pending.orphanPunches,
+                quarantined: state.quarantine.count,
+                rfidConflicts: state.conflicts.count,
+                skippedRows: state.skipped.count,
+                deviceLabel: deviceLabel,
+                deviceModel: SupabaseConfig.deviceModel,
+                osVersion: SupabaseConfig.osVersion,
+                credentialStorage: credentials.location(of: .password).rawValue
             )
         )
         try await api.upsert(table: SupabaseTable.kioskStatus, rows: [status], onConflict: "id")
     }
 
-    // MARK: - Bookkeeping
+    static func pushStage(forTable table: String) -> SyncStage {
+        switch table {
+        case SupabaseTable.employees: .pushEmployees
+        case SupabaseTable.receipts: .pushReceipts
+        case SupabaseTable.deletions: .pushDeletions
+        default: .pushPunches
+        }
+    }
+
+    // MARK: - Pending counts & health
 
     func refreshPendingCounts() {
-        pendingEmployees = count(FetchDescriptor<Employee>(predicate: #Predicate { $0.needsSync == true }))
-        pendingPunches = count(FetchDescriptor<PunchLog>(predicate: #Predicate { $0.needsSync == true }))
-        pendingReceipts = count(FetchDescriptor<MessageReceipt>(predicate: #Predicate { $0.needsSync == true }))
-        pendingDeletions = count(FetchDescriptor<PendingDeletion>())
-    }
+        do {
+            let dirtyEmployees = try context.fetchCount(
+                FetchDescriptor<Employee>(predicate: #Predicate { $0.needsSync == true }))
+            let dirtyPunches = try context.fetchCount(
+                FetchDescriptor<PunchLog>(predicate: #Predicate { $0.needsSync == true && $0.employee != nil }))
+            let orphans = try context.fetchCount(
+                FetchDescriptor<PunchLog>(predicate: #Predicate { $0.needsSync == true && $0.employee == nil }))
+            let dirtyReceipts = try context.fetchCount(
+                FetchDescriptor<MessageReceipt>(predicate: #Predicate { $0.needsSync == true }))
+            let deletions = try context.fetchCount(FetchDescriptor<PendingDeletion>())
 
-    private func count<T: PersistentModel>(_ descriptor: FetchDescriptor<T>) -> Int {
-        (try? context.fetchCount(descriptor)) ?? 0
-    }
+            let held = store.state.quarantine
+            func heldCount(_ table: String) -> Int { held.filter { $0.table == table }.count }
 
-    private func advanceWatermark(to observed: Date?) {
-        // Only a timestamp Postgres actually produced may move the mark.
-        // Deriving one from the device clock looks harmless — it saves
-        // re-requesting an empty delta — but an iPad whose clock runs even a
-        // few minutes fast would push the watermark past every row the
-        // server is about to write, and pulls would silently stop returning
-        // anything ever again. An empty delta query is cheap; that is not.
-        guard let observed else { return }
-        if observed > SupabaseConfig.pullWatermark {
-            SupabaseConfig.pullWatermark = observed
+            var snapshot = PendingSnapshot()
+            snapshot.employees = max(0, dirtyEmployees - heldCount(SupabaseTable.employees))
+            snapshot.punches = max(0, dirtyPunches - heldCount(SupabaseTable.punches))
+            snapshot.receipts = max(0, dirtyReceipts - heldCount(SupabaseTable.receipts))
+            snapshot.deletions = max(0, deletions - heldCount(SupabaseTable.deletions))
+            snapshot.orphanPunches = orphans
+            snapshot.unsentTotal = dirtyEmployees + dirtyPunches + orphans + dirtyReceipts + deletions
+            snapshot.quarantined = held.count
+            snapshot.oldestPendingAt = try oldestPendingDate()
+            if snapshot != pending { pending = snapshot }
+            countsError = nil
+        } catch {
+            // Surfaced, not swallowed: a store that can't be counted is a
+            // store the push can't read either.
+            countsError = "Could not read the local queue: \(describe(error))"
         }
+        updateHealth()
     }
 
-    private func punch(withID id: UUID) -> PunchLog? {
-        var descriptor = FetchDescriptor<PunchLog>(predicate: #Predicate { $0.id == id })
-        descriptor.fetchLimit = 1
-        return (try? context.fetch(descriptor))?.first
+    private func oldestPendingDate() throws -> Date? {
+        var punch = FetchDescriptor<PunchLog>(
+            predicate: #Predicate { $0.needsSync == true && $0.employee != nil },
+            sortBy: [SortDescriptor(\.updatedAt)]
+        )
+        punch.fetchLimit = 1
+        var employee = FetchDescriptor<Employee>(
+            predicate: #Predicate { $0.needsSync == true },
+            sortBy: [SortDescriptor(\.updatedAt)]
+        )
+        employee.fetchLimit = 1
+        var deletion = FetchDescriptor<PendingDeletion>(sortBy: [SortDescriptor(\.queuedAt)])
+        deletion.fetchLimit = 1
+        var receipt = FetchDescriptor<MessageReceipt>(
+            predicate: #Predicate { $0.needsSync == true },
+            sortBy: [SortDescriptor(\.seenAt)]
+        )
+        receipt.fetchLimit = 1
+
+        let candidates: [Date?] = [
+            try context.fetch(punch).first?.updatedAt,
+            try context.fetch(employee).first?.updatedAt,
+            try context.fetch(deletion).first?.queuedAt,
+            try context.fetch(receipt).first?.seenAt,
+        ]
+        return candidates.compactMap { $0 }.min()
     }
 
-    private func chunk<T>(_ items: [T]) -> [[T]] {
-        guard items.count > Self.batchSize else { return [items] }
-        return stride(from: 0, to: items.count, by: Self.batchSize).map {
-            Array(items[$0..<min($0 + Self.batchSize, items.count)])
+    func updateHealth() {
+        let state = store.state
+        let total = pending.total
+        let next: SyncHealth
+        if !isConfigured {
+            next = SyncHealth(state: .notConfigured, pendingCount: total, lastSuccessAt: state.lastSuccessAt,
+                              message: "Cloud sync is not set up on this iPad.")
+        } else if isSyncing && (total > 0 || state.lastSuccessAt == nil) {
+            next = SyncHealth(state: .syncing, pendingCount: total, lastSuccessAt: state.lastSuccessAt,
+                              message: state.lastSuccessAt == nil
+                                ? "Downloading studio data…"
+                                : "Uploading \(total) change\(total == 1 ? "" : "s")…")
+        } else if !isOnline || state.lastOutcome == .offline {
+            next = SyncHealth(state: .offline, pendingCount: total, lastSuccessAt: state.lastSuccessAt,
+                              message: total > 0
+                                ? "Offline — \(total) change\(total == 1 ? "" : "s") saved on this iPad."
+                                : "Offline — punches are saved on this iPad.")
+        } else if let reason = attentionReason(state) {
+            next = SyncHealth(state: .needsAttention, pendingCount: total, lastSuccessAt: state.lastSuccessAt,
+                              message: reason)
+        } else {
+            next = SyncHealth(state: .healthy, pendingCount: total, lastSuccessAt: state.lastSuccessAt,
+                              message: total > 0
+                                ? "\(total) change\(total == 1 ? "" : "s") waiting to upload."
+                                : "Up to date.")
         }
+        if next != health { health = next }
     }
 
-    private func describe(_ error: any Error) -> String {
+    private func attentionReason(_ state: PersistedSyncState) -> String? {
+        if authFailureCount > 0 { return "Sign-in rejected — re-enter the kiosk password." }
+        if let countsError { return countsError }
+        // Never "healthy" without a success on record: a fresh iPad whose
+        // first sync failed (or hasn't run yet) must say so.
+        if state.lastSuccessAt == nil {
+            if let failure = state.lastFailures.first {
+                return "Has never synced successfully — \(failure.stage.displayName) failed."
+            }
+            return state.lastOutcome == nil
+                ? "Waiting for the first sync."
+                : "Has never synced successfully."
+        }
+        if state.consecutiveFailures >= 2 { return "The last \(state.consecutiveFailures) syncs had errors." }
+        if state.lastOutcome == .failed || (state.lastOutcome == .partial && !state.lastFailures.isEmpty) {
+            let stage = state.lastFailures.first?.stage.displayName ?? "A step"
+            return "Last sync had a problem: \(stage) failed."
+        }
+        if !state.quarantine.isEmpty {
+            return "\(state.quarantine.count) row\(state.quarantine.count == 1 ? "" : "s") held back by the server."
+        }
+        if !state.conflicts.isEmpty {
+            return "\(state.conflicts.count) card-number conflict\(state.conflicts.count == 1 ? "" : "s")."
+        }
+        if pending.orphanPunches > 0 {
+            return "\(pending.orphanPunches) punch\(pending.orphanPunches == 1 ? "" : "es") with no employee."
+        }
+        if let oldest = pending.oldestPendingAt,
+           Date().timeIntervalSince(oldest) > Self.stalePendingThreshold,
+           state.lastOutcome != .ok {
+            return "Some changes have been waiting over 6 hours to upload."
+        }
+        return nil
+    }
+
+    // MARK: - Helpers
+
+    func describe(_ error: any Error) -> String {
         if let supabase = error as? SupabaseError { return supabase.message }
         return error.localizedDescription
+    }
+
+    /// Saves only when the merge actually changed something.
+    func saveIfNeeded() throws {
+        if context.hasChanges { try context.save() }
+    }
+
+    func chunk<T>(_ items: [T], size: Int) -> [[T]] {
+        guard items.count > size else { return items.isEmpty ? [] : [items] }
+        return stride(from: 0, to: items.count, by: size).map {
+            Array(items[$0..<min($0 + size, items.count)])
+        }
     }
 }

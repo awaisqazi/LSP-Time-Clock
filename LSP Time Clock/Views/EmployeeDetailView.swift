@@ -1,14 +1,29 @@
 import SwiftUI
 import SwiftData
 
+/// Full-screen staff profile (replaces the dashboard in `ContentView`).
+///
+/// Layout, decided from real geometry via `LayoutModeReader`:
+/// * Landscape — profile, classification and actions in a ~460 pt column
+///   on the left; punch history fills the right and scrolls on its own, so
+///   the actions never sit below a long history.
+/// * Portrait — one centred column (max 760 pt): profile, classification,
+///   actions as a two-across grid with the destructive pair grouped under
+///   "Account", then history.
+/// * Compact — the same column, buttons stacked.
+///
+/// Sheets and alerts hang off the root, outside the layout switch, so an
+/// open sheet survives rotation.
 struct EmployeeDetailView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.modelContext) private var modelContext
-    @Environment(\.horizontalSizeClass) private var hSizeClass
 
     let employeeID: UUID
 
     @State private var employee: Employee?
+    /// True once the lookup has run, so a missing person shows a message
+    /// (with a way back) instead of an endless spinner.
+    @State private var didLoad = false
     @State private var showingReplaceConfirm = false
     @State private var showingDeactivateConfirm = false
     @State private var showingActivateConfirm = false
@@ -23,37 +38,48 @@ struct EmployeeDetailView: View {
     /// taps a different segment.
     @State private var profileRoleSelection: EmployeeRole = .instructor
 
-    private var isCompact: Bool { hSizeClass == .compact }
+    /// The dashboard section the admin came from — the back button returns
+    /// there (it was hard-coded "Directory", a name used nowhere else).
+    private var backTitle: String {
+        (coordinator.adminSection ?? .overview).title
+    }
+
+    private var firstName: String {
+        guard let employee else { return "them" }
+        return employee.firstName.isEmpty ? employee.displayName : employee.firstName
+    }
 
     var body: some View {
         ZStack {
             Theme.backgroundGradient.ignoresSafeArea()
 
-            if let employee {
-                VStack(spacing: 0) {
-                    header
+            VStack(spacing: 0) {
+                header
 
-                    ScrollView {
-                        VStack(spacing: isCompact ? 16 : 24) {
-                            profileCard(for: employee)
-
-                            classificationCard(for: employee)
-
-                            actions(for: employee)
-
-                            historySection(for: employee)
+                if let employee {
+                    LayoutModeReader { mode, size in
+                        switch mode {
+                        case .landscape:
+                            landscapeLayout(employee, size: size)
+                        case .portrait, .compact:
+                            stackedLayout(employee, compact: mode.isCompact)
                         }
-                        .padding(isCompact ? 16 : 24)
                     }
+                } else if didLoad {
+                    missingState
+                } else {
+                    ProgressView()
+                        .tint(Theme.text)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else {
-                ProgressView().tint(Theme.text)
             }
         }
+        .tint(Theme.goldInk)
         .onAppear {
             let loaded = EmployeeLookup.byID(employeeID, in: modelContext)
             employee = loaded
             profileRoleSelection = loaded?.profileRole ?? .instructor
+            didLoad = true
         }
         .onTapGesture { coordinator.userActivity() }
         .sheet(isPresented: $showingEdit, onDismiss: {
@@ -77,23 +103,23 @@ struct EmployeeDetailView: View {
         }
         .alert("Has the lost card fee been collected?", isPresented: $showingReplaceConfirm) {
             Button("Cancel", role: .cancel) { }
-            Button("Yes — Scan New Card") {
-                coordinator.go(to: .scanning(.replaceCard(employeeID: employeeID)))
+            Button("Yes — Open Badge Station") {
+                openBadgeStation()
             }
         } message: {
-            Text("Scan the replacement card after collecting the fee. The new card will overwrite the instructor's current card tag.")
+            Text("Badge Station will open with \(firstName) selected. Scan the replacement badge there — you'll confirm the old and new numbers before anything changes.")
         }
-        .alert("Deactivate Instructor?", isPresented: $showingDeactivateConfirm) {
+        .alert("Deactivate \(firstName)?", isPresented: $showingDeactivateConfirm) {
             Button("Cancel", role: .cancel) { }
             Button("Deactivate", role: .destructive) { deactivateEmployee() }
         } message: {
-            Text("They will be hidden from the active roster and unable to clock in. Their punch history is preserved and they can be reactivated any time.")
+            Text("They will be hidden from the active roster and unable to clock in. If they're on the clock now, that shift is closed. Their punch history is kept and they can be reactivated any time.")
         }
-        .alert("Reactivate Instructor?", isPresented: $showingActivateConfirm) {
+        .alert("Reactivate \(firstName)?", isPresented: $showingActivateConfirm) {
             Button("Cancel", role: .cancel) { }
             Button("Reactivate") { activateEmployee() }
         } message: {
-            Text("They will reappear on the active roster and can clock in with their card.")
+            Text("They will reappear on the active roster and can clock in with their badge.")
         }
         .alert("Delete Permanently?", isPresented: $showingDeleteConfirm) {
             Button("Cancel", role: .cancel) { }
@@ -110,12 +136,85 @@ struct EmployeeDetailView: View {
         guard let employee else { return "" }
         let name = employee.displayName
         let card: String = employee.hasAssignedCard
-            ? "\nThe RFID card #\(employee.rfidTag) will be released and can be assigned to someone else."
+            ? "\nBadge #\(employee.rfidTag) will be released and can be given to someone else."
             : ""
         return "\(name)'s profile, photo, and entire punch history will be permanently deleted. This cannot be undone — use Deactivate if you may need their history later.\(card)"
     }
 
-    // MARK: - Pieces
+    // MARK: - Layouts
+
+    private func landscapeLayout(_ employee: Employee, size: CGSize) -> some View {
+        let leftWidth = min(470, max(400, size.width * 0.4))
+        return HStack(alignment: .top, spacing: 0) {
+            ScrollView {
+                VStack(spacing: 16) {
+                    regularProfileCard(for: employee, photoSize: 96)
+                    classificationCard(for: employee)
+                    actions(for: employee, twoAcross: true)
+                }
+                .padding(.leading, 24)
+                .padding(.trailing, 12)
+                .padding(.vertical, 20)
+            }
+            .frame(width: leftWidth)
+
+            ScrollView {
+                historySection(for: employee, compact: false)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 24)
+                    .padding(.vertical, 20)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func stackedLayout(_ employee: Employee, compact: Bool) -> some View {
+        ScrollView {
+            VStack(spacing: compact ? 16 : 20) {
+                if compact {
+                    compactProfileCard(for: employee)
+                } else {
+                    regularProfileCard(for: employee, photoSize: 120)
+                }
+                classificationCard(for: employee)
+                actions(for: employee, twoAcross: !compact)
+                historySection(for: employee, compact: compact)
+            }
+            .padding(compact ? 16 : 24)
+            .frame(maxWidth: 760)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var missingState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "person.crop.circle.badge.questionmark")
+                .font(.system(size: 54, weight: .semibold))
+                .foregroundStyle(Theme.textFaint)
+                .accessibilityHidden(true)
+            Text("This person is no longer on the roster")
+                .font(.system(size: 22, weight: .black, design: .rounded))
+                .foregroundStyle(Theme.text)
+                .multilineTextAlignment(.center)
+            Text("They may have been deleted on this iPad or from the web portal.")
+                .font(.system(size: 15, weight: .medium, design: .rounded))
+                .foregroundStyle(Theme.textMuted)
+                .multilineTextAlignment(.center)
+            Button {
+                coordinator.go(to: .admin)
+            } label: {
+                Label("Back to \(backTitle)", systemImage: "chevron.left")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .frame(maxWidth: 360)
+            .padding(.top, 8)
+        }
+        .padding(32)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Header
 
     private var header: some View {
         HStack(spacing: 12) {
@@ -124,38 +223,56 @@ struct EmployeeDetailView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.left")
-                    Text("Directory")
+                        .font(.system(size: 17, weight: .bold))
+                    Text(backTitle)
                 }
-                .font(.system(size: isCompact ? 15 : 16, weight: .semibold, design: .rounded))
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
                 .foregroundStyle(Theme.text)
+                .padding(.trailing, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back to \(backTitle)")
+
+            Spacer(minLength: 8)
+
+            if let employee {
+                Text(employee.displayName)
+                    .font(.system(size: 17, weight: .heavy, design: .rounded))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Button {
+                AdminSessionState.shared.reset()
                 coordinator.goHome()
             } label: {
-                Image(systemName: "house.fill")
-                    .font(.system(size: isCompact ? 16 : 18, weight: .semibold))
+                Label("Lock", systemImage: "lock.fill")
+                    .labelStyle(.titleAndIcon)
+                    .font(.system(size: 16, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.textMuted)
+                    .padding(.leading, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Lock admin")
+            .accessibilityHint("Returns to the time clock.")
         }
-        .padding(.horizontal, isCompact ? 16 : 24)
-        .padding(.vertical, isCompact ? 12 : 16)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 6)
         .background(
             Theme.surface
                 .shadow(color: Theme.tan.opacity(0.15), radius: 8, y: 2)
+                .ignoresSafeArea(edges: .top)
         )
     }
 
-    @ViewBuilder
-    private func profileCard(for employee: Employee) -> some View {
-        if isCompact {
-            compactProfileCard(for: employee)
-        } else {
-            regularProfileCard(for: employee)
-        }
-    }
+    // MARK: - Profile
 
     private func compactProfileCard(for employee: Employee) -> some View {
         VStack(spacing: 12) {
@@ -171,16 +288,15 @@ struct EmployeeDetailView: View {
                 Text(employee.email)
                     .font(.system(size: 13, weight: .medium, design: .rounded))
                     .foregroundStyle(Theme.textMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                HStack(spacing: 8) {
-                    Image(systemName: "wave.3.right")
-                    Text(employee.rfidTag)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                if !employee.role.isEmpty {
+                    Text(employee.role)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textMuted)
                 }
-                .foregroundStyle(Theme.textFaint)
-
-                statusPill(clockedIn: employee.isCurrentlyClockedIn)
+                badgeLine(for: employee, size: 12)
+                statusPills(for: employee)
                     .padding(.top, 4)
             }
         }
@@ -188,88 +304,100 @@ struct EmployeeDetailView: View {
         .card()
     }
 
-    private func regularProfileCard(for employee: Employee) -> some View {
-        HStack(spacing: 20) {
-            profilePhoto(for: employee, size: 120)
+    private func regularProfileCard(for employee: Employee, photoSize: CGFloat) -> some View {
+        HStack(alignment: .center, spacing: 20) {
+            profilePhoto(for: employee, size: photoSize)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(employee.fullName)
-                    .font(.system(size: 28, weight: .black, design: .rounded))
+                    .font(.system(size: 26, weight: .black, design: .rounded))
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(employee.email)
                     .font(.system(size: 14, weight: .medium, design: .rounded))
                     .foregroundStyle(Theme.textMuted)
-                HStack(spacing: 8) {
-                    Image(systemName: "wave.3.right")
-                    Text(employee.rfidTag)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !employee.role.isEmpty {
+                    Text(employee.role)
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(1)
+                        .accessibilityLabel("Job title: \(employee.role)")
                 }
-                .foregroundStyle(Theme.textFaint)
-
-                statusPill(clockedIn: employee.isCurrentlyClockedIn)
+                badgeLine(for: employee, size: 13)
+                statusPills(for: employee)
                     .padding(.top, 4)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
         }
         .card()
     }
 
-    private func profilePhoto(for employee: Employee, size: CGFloat) -> some View {
-        Group {
-            if let img = PhotoStorage.load(fileName: employee.photoFileName) {
-                Image(uiImage: img).resizable().scaledToFill()
+    @ViewBuilder
+    private func statusPills(for employee: Employee) -> some View {
+        HStack(spacing: 8) {
+            if employee.isActive {
+                if employee.isCurrentlyClockedIn {
+                    AdminStatusBadge(text: "CLOCKED IN", ink: Theme.success, fill: Theme.success.opacity(0.15))
+                } else {
+                    AdminStatusBadge(text: "CLOCKED OUT", ink: Theme.textMuted, fill: Theme.tan.opacity(0.2))
+                }
             } else {
-                Image(systemName: "person.fill")
-                    .font(.system(size: size * 0.37))
-                    .foregroundStyle(Theme.textFaint)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.tan.opacity(0.15))
+                AdminStatusBadge(text: "INACTIVE", ink: Theme.textMuted, fill: Theme.textFaint.opacity(0.15))
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-        .overlay(Circle().stroke(Theme.brandGradient, lineWidth: 3))
     }
 
-    private func statusPill(clockedIn: Bool) -> some View {
-        Text(clockedIn ? "CLOCKED IN" : "CLOCKED OUT")
-            .font(.system(size: 11, weight: .heavy, design: .rounded))
-            .tracking(2)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule().fill(
-                    clockedIn
-                        ? Theme.success.opacity(0.15)
-                        : Theme.tan.opacity(0.2)
-                )
-            )
-            .foregroundStyle(clockedIn ? Theme.success : Theme.textMuted)
+    /// Badge number, or a plain-words "No badge assigned" instead of the
+    /// internal `PENDING:<uuid>` placeholder.
+    @ViewBuilder
+    private func badgeLine(for employee: Employee, size: CGFloat) -> some View {
+        if employee.hasAssignedCard {
+            HStack(spacing: 8) {
+                Image(systemName: "wave.3.right")
+                    .accessibilityHidden(true)
+                Text(employee.rfidTag)
+                    .font(.system(size: size, weight: .semibold, design: .monospaced))
+            }
+            .foregroundStyle(Theme.textMuted)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Badge \(employee.rfidTag)")
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "wave.3.right")
+                    .accessibilityHidden(true)
+                Text("No badge assigned")
+                    .font(.system(size: size, weight: .heavy, design: .rounded))
+            }
+            .foregroundStyle(Theme.goldInk)
+        }
     }
+
+    private func openBadgeStation() {
+        coordinator.go(to: .badgeStation(focus: employeeID, returnTo: .employeeDetail(employeeID)))
+    }
+
+    private func profilePhoto(for employee: Employee, size: CGFloat) -> some View {
+        EmployeeAvatar(employee: employee, size: size)
+            .overlay(Circle().stroke(Theme.brandGradient, lineWidth: 3))
+    }
+
+    // MARK: - Classification
 
     /// Inline classification editor surfaced directly on the detail page so
     /// admins don't have to open the full Edit sheet (and re-confirm the
-    /// PIN) just to flip an instructor's role. Saves on every selection
-    /// change with a toast for feedback.
+    /// PIN) just to change it. Saves on every selection change with a toast.
     private func classificationCard(for employee: Employee) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("CLASSIFICATION")
-                    .font(.system(size: 11, weight: .heavy, design: .rounded))
-                    .tracking(2)
-                    .foregroundStyle(Theme.textFaint)
-                Spacer()
-                Text(employee.profileRole.displayName)
-                    .font(.system(size: 12, weight: .heavy, design: .rounded))
-                    .tracking(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Theme.brandGradient))
-                    .foregroundStyle(Theme.text)
-            }
+            Text("CLASSIFICATION")
+                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                .tracking(2)
+                .foregroundStyle(Theme.textMuted)
+                .accessibilityAddTraits(.isHeader)
 
             Picker("Classification", selection: $profileRoleSelection) {
                 ForEach(EmployeeRole.allCases) { role in
@@ -277,14 +405,17 @@ struct EmployeeDetailView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(.large)
             .onChange(of: profileRoleSelection) { _, newValue in
                 updateProfileRole(newValue)
             }
 
-            Text("Determines whether this employee can clock in as an Instructor, a Coordinator, or pick a side at clock-in.")
+            Text("Which kind of shift they clock in for. “Both” asks at each clock-in.")
                 .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(Theme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .card()
     }
 
@@ -296,119 +427,158 @@ struct EmployeeDetailView: View {
         do {
             try modelContext.save()
             Feedback.success()
-            coordinator.showToast("Role set to \(newRole.displayName).", style: .success)
-            // Re-bind to force the header chip + any computed views to
-            // re-render with the new value.
+            coordinator.showToast("Classification set to \(newRole.displayName).", style: .success)
+            // Re-bind to force any computed views to re-render.
             self.employee = employee
         } catch {
             Feedback.error()
-            coordinator.showToast("Couldn't save role: \(error.localizedDescription)", style: .error)
+            coordinator.showToast("Couldn't save classification: \(error.localizedDescription)", style: .error)
             // Revert the picker so the UI mirrors what's actually persisted.
             profileRoleSelection = employee.profileRole
         }
     }
 
-    private func actions(for employee: Employee) -> some View {
-        VStack(spacing: 12) {
-            Button {
-                showingEdit = true
-            } label: {
-                Label("Edit Profile", systemImage: "pencil")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-            .buttonStyle(PrimaryButtonStyle())
+    // MARK: - Actions
 
-            Button {
-                showingReplaceConfirm = true
-            } label: {
-                Label("Replace Lost Card", systemImage: "creditcard.trianglebadge.exclamationmark")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-            .buttonStyle(SecondaryButtonStyle())
+    /// Everyday actions first (Edit, Badge); the destructive pair sits
+    /// apart under "Account" with Deactivate — the safer choice — first.
+    private func actions(for employee: Employee, twoAcross: Bool) -> some View {
+        let layout = twoAcross
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+            : AnyLayout(VStackLayout(spacing: 12))
 
-            if employee.isActive {
-                Button(role: .destructive) {
-                    showingDeactivateConfirm = true
+        return VStack(alignment: .leading, spacing: 12) {
+            layout {
+                Button {
+                    showingEdit = true
                 } label: {
-                    Label("Deactivate Instructor", systemImage: "person.fill.xmark")
+                    Label("Edit Profile", systemImage: "pencil")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .buttonStyle(AdminActionButtonStyle(prominent: true))
+
+                if employee.hasAssignedCard {
+                    Button {
+                        showingReplaceConfirm = true
+                    } label: {
+                        Label("Replace Lost Badge", systemImage: "creditcard.trianglebadge.exclamationmark")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .buttonStyle(AdminActionButtonStyle())
+                } else {
+                    // Never had a badge: nothing was lost, so no fee prompt.
+                    Button {
+                        openBadgeStation()
+                    } label: {
+                        Label("Assign Badge", systemImage: "wave.3.right.circle.fill")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .buttonStyle(AdminActionButtonStyle())
+                }
+            }
+
+            Text("ACCOUNT")
+                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                .tracking(2)
+                .foregroundStyle(Theme.textMuted)
+                .padding(.top, 8)
+                .accessibilityAddTraits(.isHeader)
+
+            layout {
+                if employee.isActive {
+                    Button(role: .destructive) {
+                        showingDeactivateConfirm = true
+                    } label: {
+                        Label("Deactivate", systemImage: "person.fill.xmark")
+                            .foregroundStyle(Theme.danger)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .buttonStyle(AdminActionButtonStyle())
+                    .accessibilityLabel("Deactivate \(employee.displayName)")
+                } else {
+                    Button {
+                        showingActivateConfirm = true
+                    } label: {
+                        Label("Reactivate", systemImage: "person.fill.checkmark")
+                            .foregroundStyle(Theme.success)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .buttonStyle(AdminActionButtonStyle())
+                    .accessibilityLabel("Reactivate \(employee.displayName)")
+                }
+
+                // Hard delete sits after Deactivate so it isn't the obvious
+                // first choice. Use it when the badge needs to come back into
+                // circulation for a new hire.
+                Button(role: .destructive) {
+                    showingDeleteConfirm = true
+                } label: {
+                    Label("Delete Permanently", systemImage: "trash.fill")
                         .foregroundStyle(Theme.danger)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                 }
-                .buttonStyle(SecondaryButtonStyle())
-            } else {
-                Button {
-                    showingActivateConfirm = true
-                } label: {
-                    Label("Reactivate Instructor", systemImage: "person.fill.checkmark")
-                        .foregroundStyle(Theme.success)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
-                .buttonStyle(SecondaryButtonStyle())
+                .buttonStyle(AdminActionButtonStyle())
+                .accessibilityLabel("Delete \(employee.displayName) permanently")
             }
-
-            // Hard delete sits below Deactivate so it isn't the obvious
-            // first choice — the safer "keep history" action is what an
-            // admin lands on by default. Use this when the card needs to
-            // come back into circulation for a new hire.
-            Button(role: .destructive) {
-                showingDeleteConfirm = true
-            } label: {
-                Label("Delete Permanently", systemImage: "trash.fill")
-                    .foregroundStyle(Theme.danger)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-            .buttonStyle(SecondaryButtonStyle())
         }
     }
 
-    private func historySection(for employee: Employee) -> some View {
+    // MARK: - History
+
+    private func historySection(for employee: Employee, compact: Bool) -> some View {
         let sorted = employee.punchLogs.sorted { $0.clockInTime > $1.clockInTime }
         let totalHours = sorted.compactMap { $0.totalHours }.reduce(0, +)
 
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Text("Punch History")
-                    .font(.system(size: isCompact ? 18 : 20, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Theme.text)
-                Spacer()
-                Text(String(format: "%.1f hrs total", totalHours))
-                    .font(.system(size: isCompact ? 12 : 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.textMuted)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Punch History")
+                        .font(.system(size: compact ? 18 : 20, weight: .heavy, design: .rounded))
+                        .foregroundStyle(Theme.text)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(String(format: "%d punch%@ · %.1f hrs total", sorted.count, sorted.count == 1 ? "" : "es", totalHours))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                Spacer(minLength: 8)
 
                 Button {
                     showingAddPunch = true
                 } label: {
-                    Label("Add", systemImage: "plus.circle.fill")
+                    Label("Add Punch", systemImage: "plus.circle.fill")
                         .labelStyle(.titleAndIcon)
-                        .font(.system(size: isCompact ? 12 : 13, weight: .heavy, design: .rounded))
+                        .font(.system(size: 14, weight: .heavy, design: .rounded))
                         .foregroundStyle(Theme.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
                         .background(Capsule().fill(Theme.gold))
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(AdminRowButtonStyle())
+                .accessibilityHint("Record a punch for \(employee.displayName) by hand.")
             }
 
             if sorted.isEmpty {
-                Text("No punches recorded.")
-                    .font(.system(size: 15, weight: .medium, design: .rounded))
-                    .foregroundStyle(Theme.textFaint)
-                    .padding(.vertical, 20)
-                    .frame(maxWidth: .infinity)
+                AdminEmptyState(
+                    icon: "clock.badge.questionmark",
+                    title: "No punches recorded",
+                    message: "Their shifts appear here once they clock in, or add one by hand."
+                )
             } else {
-                VStack(spacing: 8) {
+                LazyVStack(spacing: 8) {
                     ForEach(sorted) { log in
                         Button {
                             editingPunch = log
                         } label: {
-                            punchRow(log)
+                            punchRow(log, compact: compact)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AdminRowButtonStyle())
                     }
                 }
             }
@@ -416,57 +586,42 @@ struct EmployeeDetailView: View {
         .card()
     }
 
-    private func punchRow(_ log: PunchLog) -> some View {
-        let dateFmt: DateFormatter = {
-            let f = DateFormatter()
-            f.dateFormat = "EEE, MMM d"
-            return f
-        }()
-        let timeFmt: DateFormatter = {
-            let f = DateFormatter()
-            f.dateFormat = "h:mm a"
-            return f
-        }()
-
-        return HStack {
+    private func punchRow(_ log: PunchLog, compact: Bool) -> some View {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(dateFmt.string(from: log.clockInTime))
-                    .font(.system(size: isCompact ? 13 : 14, weight: .bold, design: .rounded))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                HStack(spacing: 8) {
+                    Text(AdminDateFormat.weekdayDay.string(from: log.clockInTime))
+                        .font(.system(size: compact ? 13 : 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                    ShiftRolePill(role: log.shiftRole)
+                }
                 HStack(spacing: 6) {
-                    Text("IN \(timeFmt.string(from: log.clockInTime))")
+                    Text("IN \(AdminDateFormat.time.string(from: log.clockInTime))")
                     Text("·")
                     if let out = log.clockOutTime {
-                        Text("OUT \(timeFmt.string(from: out))")
+                        Text("OUT \(AdminDateFormat.time.string(from: out))")
                     } else {
-                        Text("OUT —")
-                            .foregroundStyle(Theme.warning)
+                        Text("STILL OPEN")
+                            .foregroundStyle(Theme.goldInk)
                     }
                 }
-                .font(.system(size: isCompact ? 11 : 12, weight: .medium, design: .monospaced))
+                .font(.system(size: compact ? 12 : 13, weight: .semibold, design: .rounded))
+                .monospacedDigit()
                 .foregroundStyle(Theme.textMuted)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.8)
             }
 
             Spacer(minLength: 0)
 
             VStack(alignment: .trailing, spacing: 4) {
                 Text(log.totalHours.map { String(format: "%.2f h", $0) } ?? "—")
-                    .font(.system(size: isCompact ? 14 : 15, weight: .bold, design: .rounded))
+                    .font(.system(size: compact ? 14 : 15, weight: .bold, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(Theme.text)
                 if log.wasForcedOut {
-                    Text("FORCED")
-                        .font(.system(size: 9, weight: .heavy, design: .rounded))
-                        .tracking(1.5)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule().fill(Theme.gold)
-                        )
-                        .foregroundStyle(Theme.text)
+                    AdminStatusBadge(text: "FORCED", ink: Theme.goldInk, fill: Theme.gold.opacity(0.25))
                 }
             }
 
@@ -474,15 +629,21 @@ struct EmployeeDetailView: View {
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(Theme.textFaint)
                 .padding(.leading, 4)
+                .accessibilityHidden(true)
         }
-        .padding(.horizontal, isCompact ? 10 : 14)
-        .padding(.vertical, isCompact ? 10 : 12)
+        .padding(.horizontal, compact ? 10 : 14)
+        .padding(.vertical, compact ? 10 : 12)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Theme.cream.opacity(0.7))
         )
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens the punch editor.")
     }
+
+    // MARK: - Mutations
 
     private func deactivateEmployee() {
         guard let employee else { return }
