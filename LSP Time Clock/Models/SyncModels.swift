@@ -195,3 +195,87 @@ final class MessageReceipt {
         self.needsSync = true
     }
 }
+
+// MARK: - Shift task sign-offs
+
+/// A coordinator's sign-off on their assigned shift tasks, written at
+/// clock-out and sent later through `studio_ops_kiosk_signoff`.
+///
+/// Like a receipt, it is recorded locally first so a studio with no Wi-Fi
+/// loses nothing. The server call is idempotent and keyed on the punch, so
+/// resending after a flaky response is harmless.
+@Model
+final class ShiftSignoff {
+    @Attribute(.unique) var id: UUID
+    var punchID: UUID = UUID()
+    var opened: Bool = false
+    var closing: Bool = false
+    /// Assignment keys ticked on the kiosk at clock-out (not the ones
+    /// someone else had already done).
+    var doneKeys: [String] = []
+    /// Why some tasks were left undone; nil when they left it empty.
+    var note: String?
+    var signedAt: Date = Date()
+    /// When each box in `doneKeys` was ticked on the kiosk, as JSON
+    /// (`[String: Date]`). Optional plain `Data` so rows written before
+    /// this field existed migrate lightly and read as no times. Use
+    /// `doneAt`.
+    var doneAtData: Data? = nil
+    /// False for a mid-shift save ("Save and keep working"): at most one
+    /// such draft per punch, updated in place, folded into the final
+    /// sign-off and deleted at clock-out.
+    var isFinal: Bool = true
+    /// Short name of who ticked ("Ana R."), so a locally saved tick can
+    /// show who did it before the server's plan knows.
+    var doneByName: String? = nil
+
+    var needsSync: Bool = true
+    /// Set when the server refused the sign-off for good (`bad-punch`,
+    /// `bad-done`). The row is kept for an admin and never resent.
+    var rejectedReason: String?
+
+    init(
+        punchID: UUID,
+        opened: Bool,
+        closing: Bool,
+        doneKeys: [String],
+        note: String?,
+        signedAt: Date = Date(),
+        doneAt: [String: Date] = [:],
+        isFinal: Bool = true,
+        doneByName: String? = nil
+    ) {
+        self.id = UUID()
+        self.punchID = punchID
+        self.opened = opened
+        self.closing = closing
+        self.doneKeys = doneKeys
+        self.note = note
+        self.signedAt = signedAt
+        self.needsSync = true
+        self.rejectedReason = nil
+        self.doneAtData = Self.encodeDoneAt(doneAt)
+        self.isFinal = isFinal
+        self.doneByName = doneByName
+    }
+
+    /// What this row says is done, for `ShiftTasks.overlay`.
+    var localTicks: ShiftLocalTicks {
+        ShiftLocalTicks(punchID: punchID, name: doneByName, keys: doneKeys, times: doneAt, savedAt: signedAt)
+    }
+
+    /// Tick times by key; empty for older rows and for sign-offs with no
+    /// box ticked on the kiosk.
+    var doneAt: [String: Date] {
+        get {
+            guard let doneAtData,
+                  let times = try? JSONDecoder().decode([String: Date].self, from: doneAtData) else { return [:] }
+            return times
+        }
+        set { doneAtData = Self.encodeDoneAt(newValue) }
+    }
+
+    private static func encodeDoneAt(_ times: [String: Date]) -> Data? {
+        times.isEmpty ? nil : try? JSONEncoder().encode(times)
+    }
+}

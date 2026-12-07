@@ -23,6 +23,17 @@ enum DemoRosterSeeder {
             print("[DemoRosterSeeder] Skipped: cloud sync is configured on this device.")
             return
         }
+        seed(in: context)
+    }
+
+    /// `-shiftTasksDemo` only: the store there is in memory and the sync
+    /// engine inert, so seeding does not depend on the cloud setting.
+    static func seedForShiftTasksDemo(in context: ModelContext) {
+        guard ShiftTasksDemo.isActive else { return }
+        seed(in: context)
+    }
+
+    private static func seed(in context: ModelContext) {
         let existing = (try? context.fetchCount(FetchDescriptor<Employee>())) ?? 0
         guard existing == 0 else {
             print("[DemoRosterSeeder] Skipped: store already has \(existing) employees.")

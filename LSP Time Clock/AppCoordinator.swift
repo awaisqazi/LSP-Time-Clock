@@ -35,6 +35,9 @@ enum AppMode: Equatable {
 final class AppCoordinator {
     static let adminPIN = "2468"
     static let autoResetInterval: TimeInterval = 30
+    /// Inactivity allowed while a coordinator works through the shift-tasks
+    /// card at clock-out. Every tap restarts it, like the 30-second one.
+    static let shiftTasksResetInterval: TimeInterval = 180
 
     var mode: AppMode = .idle
     var toast: ToastMessage?
@@ -61,6 +64,17 @@ final class AppCoordinator {
     func setRequiresAcknowledgement(_ value: Bool) {
         guard requiresAcknowledgement != value else { return }
         requiresAcknowledgement = value
+        restartResetTimerIfNeeded()
+    }
+
+    /// True while the verification screen shows the shift-tasks card: the
+    /// auto-reset stretches to `shiftTasksResetInterval` (scoped to
+    /// `.verifying`, like the acknowledgement hold).
+    private(set) var isShowingShiftTasks: Bool = false
+
+    func setShowingShiftTasks(_ value: Bool) {
+        guard isShowingShiftTasks != value else { return }
+        isShowingShiftTasks = value
         restartResetTimerIfNeeded()
     }
 
@@ -179,8 +193,11 @@ final class AppCoordinator {
         }
         guard needs else { return }
 
+        var interval = Self.autoResetInterval
+        if isShowingShiftTasks, case .verifying = mode { interval = Self.shiftTasksResetInterval }
+
         resetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(Self.autoResetInterval))
+            try? await Task.sleep(for: .seconds(interval))
             guard let self, !Task.isCancelled else { return }
             self.goHome()
         }

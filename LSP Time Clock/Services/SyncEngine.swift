@@ -100,6 +100,8 @@ struct SyncDependencies {
     var settings: UserDefaults
     var monitorsConnectivity: Bool
     var usesBackgroundTasks: Bool
+    /// Where today's shift-task plan is cached; nil keeps it in memory only.
+    var shiftPlanURL: URL? = nil
 
     static func live() -> SyncDependencies {
         // Order matters: the kiosk id must be decided from the *pre-existing*
@@ -113,7 +115,8 @@ struct SyncDependencies {
             kioskID: kioskID,
             settings: .standard,
             monitorsConnectivity: true,
-            usesBackgroundTasks: true
+            usesBackgroundTasks: true,
+            shiftPlanURL: ShiftPlanStore.liveURL
         )
     }
 }
@@ -126,8 +129,8 @@ struct SyncDependencies {
 /// Design rule that everything else follows from: **the kiosk must work
 /// perfectly with no network at all.** Sync is never on the critical path
 /// of a punch. Each run is push (deletions → employees → punches →
-/// receipts → held-row retry) then pull (employees, punches, messages) then
-/// a heartbeat, and each stage is isolated: one failing stage is recorded
+/// receipts → held-row retry → shift sign-offs) then pull (employees,
+/// punches, messages, shift plan) then a heartbeat, and each stage is isolated: one failing stage is recorded
 /// and the rest still run, a single bad row is quarantined instead of
 /// blocking its batch, and the heartbeat reports the truth either way.
 @Observable
@@ -154,6 +157,13 @@ final class SyncEngine {
     private(set) var authFailureCount = 0
     private(set) var deviceLabel: String
     let kioskID: String
+
+    /// Last good coordinator shift-task plan (cached on disk). Only trust it
+    /// through `ShiftTasks.isUsable`. Written by `SyncEngine+ShiftTasks`.
+    var shiftPlan: ShiftPlan?
+    /// True while `refreshShiftPlanIfStale` is fetching, so idle refreshes
+    /// never overlap.
+    @ObservationIgnored var isRefreshingShiftPlan = false
 
     /// Persisted bookkeeping (watermarks, quarantine, conflicts, skipped rows,
     /// last success…). Observable through the store.
@@ -197,6 +207,7 @@ final class SyncEngine {
     @ObservationIgnored let api: SupabaseAPI
     @ObservationIgnored let credentials: CredentialStore
     @ObservationIgnored let store: SyncStateStore
+    @ObservationIgnored let shiftPlanStore: ShiftPlanStore
     @ObservationIgnored private let settings: UserDefaults
     @ObservationIgnored private let usesBackgroundTasks: Bool
     @ObservationIgnored private var connectivity: ConnectivityMonitor?
@@ -228,6 +239,8 @@ final class SyncEngine {
         api = dependencies.api
         credentials = dependencies.credentials
         store = dependencies.state
+        shiftPlanStore = ShiftPlanStore(url: dependencies.shiftPlanURL)
+        shiftPlan = shiftPlanStore.plan
         settings = dependencies.settings
         usesBackgroundTasks = dependencies.usesBackgroundTasks
         kioskID = dependencies.kioskID
@@ -488,6 +501,9 @@ final class SyncEngine {
                     await stage(.pushReceipts) { try await self.pushReceipts() }
                 }
             }
+            // After punches: the server needs the punch row. Quiet by
+            // design (see SyncEngine+ShiftTasks), so it is not a `stage`.
+            if !report.halted { await pushShiftSignoffs() }
         } else if !report.halted {
             report.failures.append(StageFailure(
                 stage: .pushPunches,
@@ -500,6 +516,7 @@ final class SyncEngine {
         await stage(.pullEmployees) { try await self.pullEmployees() }
         await stage(.pullPunches) { try await self.pullPunches() }
         await stage(.pullMessages) { try await self.pullMessages() }
+        if !report.halted { await pullShiftPlan() }
 
         // Whatever stopped the run (offline mid-pull, a failed stage, an
         // interruption), the derived clocked-in flag must match the punches

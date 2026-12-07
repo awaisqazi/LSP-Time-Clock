@@ -23,6 +23,11 @@ struct VerificationView: View {
     @Query(sort: [SortDescriptor(\KioskMessage.sortOrder)])
     private var cachedMessages: [KioskMessage]
 
+    /// Sign-offs saved on this iPad (mid-shift drafts included), laid over
+    /// the plan so earlier saves show as done and read-only.
+    @Query(sort: [SortDescriptor(\ShiftSignoff.signedAt)])
+    private var localSignoffs: [ShiftSignoff]
+
     let employeeID: UUID
     let missedPunchFrom: Date?
 
@@ -41,6 +46,15 @@ struct VerificationView: View {
     // ask, and an answer slot per class for the no-shows survey.
     @State private var openLog: PunchLog?
     @State private var classSurvey: [Bool?] = []
+
+    /// Coordinator clock-out: answers on the shift-tasks card. Latched
+    /// visible the first time it has a task to show, so switching a toggle
+    /// off can never make the card (and the toggle) vanish mid-screen.
+    @State private var shiftTasks = ShiftTasksForm()
+    @State private var showsShiftTasks = false
+    /// The one "tasks left, no note" check before clocking out.
+    @State private var isAskingAboutOpenTasks = false
+    @State private var leavesTasksOpen = false
 
     /// Guards against a double tap on Confirm writing two punches.
     @State private var isSaving = false
@@ -124,6 +138,33 @@ struct VerificationView: View {
 
     private var canConfirm: Bool { confirmBlocker == nil }
 
+    /// Today's assigned tasks for the coordinator shift being closed, or nil
+    /// when there's no usable plan (offline since yesterday, RPC missing…).
+    private var shiftTasksBoard: ShiftTasksBoard? {
+        shiftTasksBoard(opened: shiftTasks.part.opened, closing: shiftTasks.part.closing)
+    }
+
+    private func shiftTasksBoard(opened: Bool, closing: Bool) -> ShiftTasksBoard? {
+        guard let openLog, let plan = usableShiftPlan(for: openLog) else { return nil }
+        return ShiftTasksBoard(plan: plan, punchID: openLog.id, employeeID: openLog.employee?.id, opened: opened, closing: closing)
+    }
+
+    /// Today's plan when it applies to `openLog`: a coordinator clock-out
+    /// whose shift began on the plan's Chicago day. A shift that began
+    /// yesterday (clock-out after midnight) never gets today's plan.
+    private func usableShiftPlan(for openLog: PunchLog) -> ShiftPlan? {
+        guard !isClockIn, openLog.shiftRole == .coordinator,
+              let plan = syncEngine.shiftPlan, ShiftTasks.isUsable(plan),
+              ShiftTasks.planMatchesPunch(plan, clockIn: openLog.clockInTime) else { return nil }
+        return ShiftTasks.overlay(plan, signoffs: localSignoffs)
+    }
+
+    /// The board while its card is on screen. Deliberately never part of
+    /// `confirmBlocker`: tasks left open must not stop a clock-out.
+    private var visibleShiftTasks: ShiftTasksBoard? {
+        showsShiftTasks ? shiftTasksBoard : nil
+    }
+
     var body: some View {
         ZStack {
             KioskBackground()
@@ -195,8 +236,29 @@ struct VerificationView: View {
         .onChange(of: messagesToAcknowledge.map(\.id), initial: true) { _, pending in
             coordinator.setRequiresAcknowledgement(!pending.isEmpty)
         }
+        // Best-effort plan refresh for a coordinator clocking out; the
+        // cached plan is on screen meanwhile and stays if this fails.
+        .task(id: openLog?.id) {
+            guard !isClockIn, openLog?.shiftRole == .coordinator else { return }
+            await syncEngine.refreshShiftPlan(timeout: 2)
+        }
+        .onChange(of: syncEngine.shiftPlan) { _, _ in prepareShiftTasks() }
+        // Working through the task list gets minutes, not 30 seconds.
+        .onChange(of: showsShiftTasks) { _, showing in
+            coordinator.setShowingShiftTasks(showing)
+        }
+        .alert("Clock out with tasks left?", isPresented: $isAskingAboutOpenTasks) {
+            Button("Go back", role: .cancel) { coordinator.userActivity() }
+            Button("Clock out anyway") {
+                leavesTasksOpen = true
+                confirm()
+            }
+        } message: {
+            Text(openTasksMessage)
+        }
         .onDisappear {
             coordinator.setRequiresAcknowledgement(false)
+            coordinator.setShowingShiftTasks(false)
         }
     }
 
@@ -306,6 +368,13 @@ struct VerificationView: View {
                effectiveShiftRole == .instructor,
                !classSurvey.isEmpty {
                 classSurveyCard(compact: compact)
+            }
+
+            // Coordinator clock-out: assigned shift tasks.
+            if let board = visibleShiftTasks {
+                ShiftTasksCard(board: board, form: $shiftTasks, punchID: openLog?.id) {
+                    coordinator.userActivity()
+                }
             }
         }
         .frame(maxWidth: 560)
@@ -460,6 +529,13 @@ struct VerificationView: View {
         let compact = mode == .compact
         let p = theme.palette
         return VStack(spacing: 12) {
+            if visibleShiftTasks != nil {
+                Text("Tick what you have done. Save to keep working, or clock out.")
+                    .font(theme.type.body(compact ? 13 : 15))
+                    .foregroundStyle(p.textMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let blocker = confirmBlocker, employee != nil {
                 Label(blocker, systemImage: "info.circle")
                     .font(theme.type.body(compact ? 14 : 16, weight: .semibold))
@@ -489,18 +565,42 @@ struct VerificationView: View {
                 Text("That's not me")
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
+                    // With the style's padding, at least 52 pt tall.
+                    .frame(minHeight: 26)
             }
             .buttonStyle(SecondaryButtonStyle())
             .accessibilityHint("Cancels without recording a punch")
 
+            // Coordinator mid-shift: save the ticks and stay clocked in.
+            // Makes no punch, so nothing above gates it.
+            let save = Button(action: saveAndKeepWorking) {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: compact ? 16 : 18, weight: .bold))
+                        .accessibilityHidden(true)
+                    Text("Save and keep working")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .frame(minHeight: 26)
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .disabled(isSaving)
+            .accessibilityHint("Saves the tasks you ticked. You stay clocked in.")
+
+            let showsSave = visibleShiftTasks != nil
             if mode == .landscape {
-                HStack(spacing: 14) {
-                    cancel.frame(maxWidth: 220)
-                    confirm
+                VStack(spacing: 12) {
+                    if showsSave { save }
+                    HStack(spacing: 14) {
+                        cancel.frame(maxWidth: 220)
+                        confirm
+                    }
                 }
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: showsSave ? 10 : 12) {
                     confirm
+                    if showsSave { save }
                     cancel
                 }
             }
@@ -529,7 +629,9 @@ struct VerificationView: View {
     }
 
     private func greeting(for employee: Employee) -> String {
-        isClockIn ? "Hi \(firstName(employee))" : "See you soon, \(firstName(employee))"
+        // A coordinator with the tasks card may only be checking their list
+        // mid-shift, so the screen does not assume they are leaving.
+        isClockIn || showsShiftTasks ? "Hi \(firstName(employee))" : "See you soon, \(firstName(employee))"
     }
 
     private func statusLine(for employee: Employee) -> String {
@@ -543,6 +645,12 @@ struct VerificationView: View {
         case .coordinator: return "Ready to clock in as coordinator"
         case .both: return "Ready to clock in"
         }
+    }
+
+    private var openTasksMessage: String {
+        let open = visibleShiftTasks?.openCount(ticked: shiftTasks.ticked) ?? 0
+        let tasks = open == 1 ? "1 assigned task is" : "\(open) assigned tasks are"
+        return "\(tasks) still open and there's no note. You can still clock out, but tasks that are often left undone without a note are noted for the studio chair."
     }
 
     private func missedPunchAlert(date: Date, compact: Bool) -> some View {
@@ -618,7 +726,135 @@ struct VerificationView: View {
             } else {
                 classSurvey = []
             }
+            prepareShiftTasks()
         }
+    }
+
+    /// Sets the shift choice's default (until the coordinator picks one)
+    /// and shows the card once the plan has a task for this employee under
+    /// any shift choice, so a mid-day default never hides opening or
+    /// closing tasks. Runs on load and again whenever a fresher plan
+    /// arrives.
+    private func prepareShiftTasks() {
+        guard let openLog, let plan = usableShiftPlan(for: openLog) else { return }
+        if !shiftTasks.partsChosen {
+            let defaults = ShiftTasks.defaultParts(for: openLog, plan: plan, in: modelContext)
+            shiftTasks.part = ShiftPart(opened: defaults.opened, closing: defaults.closing)
+        }
+        if !showsShiftTasks, ShiftTasks.hasTasksForAnyPart(plan, employeeID: openLog.employee?.id) {
+            showsShiftTasks = true
+        }
+    }
+
+    /// The coordinator's sign-off, queued with the punch so it is saved
+    /// (or rolled back) with it. Ticks are only the ones made here.
+    ///
+    /// Mid-shift saves are folded in: the final row carries their keys and
+    /// tick times too, and the draft is deleted in the same save, so a
+    /// shift ends with exactly one final row.
+    private func recordShiftSignoff(for punch: PunchLog) {
+        guard punch.id == openLog?.id else { return }
+        let draft = shiftDraft(for: punch.id)
+        let board = visibleShiftTasks
+        // Without the card (no usable plan for this shift), a draft still
+        // goes up with the clock-out so the saved work is not lost.
+        guard board != nil || draft != nil else { return }
+        let done = board?.tickedHere(shiftTasks.ticked) ?? []
+        let now = ShiftTicks(keys: done, times: ShiftTasks.doneTimes(shiftTasks.tickedAt, done: done))
+        let folded = ShiftTasks.foldDraft(
+            draft.map { ShiftTicks(keys: $0.doneKeys, times: $0.doneAt) },
+            intoFinal: now
+        )
+        var part = shiftTasks.part
+        if board == nil, !shiftTasks.partsChosen {
+            let defaults = ShiftTasks.defaultParts(for: punch, plan: syncEngine.shiftPlan, in: modelContext)
+            part = ShiftPart(opened: defaults.opened, closing: defaults.closing)
+        }
+        modelContext.insert(ShiftSignoff(
+            punchID: punch.id,
+            // One choice, so at most one of these is ever true.
+            opened: part.opened,
+            closing: part.closing,
+            doneKeys: folded.keys,
+            note: ShiftTasks.cleanNote(shiftTasks.note),
+            // Only boxes ticked on this iPad, and only those being sent.
+            doneAt: folded.times,
+            doneByName: shortName(for: punch)
+        ))
+        if let draft { modelContext.delete(draft) }
+    }
+
+    /// This punch's mid-shift draft, if any (at most one).
+    private func shiftDraft(for punchID: UUID) -> ShiftSignoff? {
+        var descriptor = FetchDescriptor<ShiftSignoff>(
+            predicate: #Predicate { $0.punchID == punchID && $0.isFinal == false },
+            sortBy: [SortDescriptor(\.signedAt)]
+        )
+        descriptor.fetchLimit = 1
+        return (try? modelContext.fetch(descriptor))?.first
+    }
+
+    private func shortName(for punch: PunchLog) -> String? {
+        guard let person = punch.employee ?? employee else { return nil }
+        return ShiftTasks.shortName(first: person.firstName, last: person.lastName)
+    }
+
+    /// "Save and keep working": stores the boxes ticked on this visit in
+    /// the punch's one draft row and goes home. No punch, so no
+    /// announcement gate, no note, no "tasks left" question.
+    private func saveAndKeepWorking() {
+        guard !isSaving, let openLog, let board = visibleShiftTasks else { return }
+        coordinator.userActivity()
+        let done = board.tickedHere(shiftTasks.ticked)
+        guard !done.isEmpty else {
+            Feedback.tap()
+            coordinator.goHome()
+            return
+        }
+        isSaving = true
+        let now = Date()
+        let saving = ShiftTicks(keys: done, times: ShiftTasks.doneTimes(shiftTasks.tickedAt, done: done))
+        let draft = shiftDraft(for: openLog.id)
+        let merged = ShiftTasks.updatedDraft(
+            draft.map { ShiftTicks(keys: $0.doneKeys, times: $0.doneAt) },
+            saving: saving
+        )
+        if let draft {
+            draft.doneKeys = merged.keys
+            draft.doneAt = merged.times
+            draft.signedAt = now
+            draft.needsSync = true
+            draft.rejectedReason = nil
+        } else {
+            // The shift choice is not stored on a mid-shift save.
+            modelContext.insert(ShiftSignoff(
+                punchID: openLog.id,
+                opened: false,
+                closing: false,
+                doneKeys: merged.keys,
+                note: nil,
+                signedAt: now,
+                doneAt: merged.times,
+                isFinal: false,
+                doneByName: shortName(for: openLog)
+            ))
+        }
+        do {
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            isSaving = false
+            Feedback.error()
+            coordinator.showToast(
+                "Your ticks weren't saved. Please try again.",
+                style: .error,
+                duration: 6
+            )
+            return
+        }
+        Feedback.tap()
+        coordinator.showToast("Saved. You are still clocked in.", style: .success)
+        coordinator.goHome()
     }
 
     /// Records that this employee actually saw each announcement rendered
@@ -697,6 +933,13 @@ struct VerificationView: View {
     private func confirm() {
         guard let employee else { return }
         guard canConfirm, !isSaving else { return }
+        // Tasks left open with no note: ask once, never block.
+        if !leavesTasksOpen, let board = visibleShiftTasks,
+           board.openCount(ticked: shiftTasks.ticked) > 0,
+           ShiftTasks.cleanNote(shiftTasks.note) == nil {
+            isAskingAboutOpenTasks = true
+            return
+        }
         isSaving = true
         coordinator.userActivity()
 
@@ -769,6 +1012,7 @@ struct VerificationView: View {
                 active.clockOutTime = Date()
                 active.markDirty()
                 closedPunchID = active.id
+                recordShiftSignoff(for: active)
             }
             // Local flag only — see the clock-in path above.
             employee.isCurrentlyClockedIn = false
@@ -861,9 +1105,11 @@ struct AnnouncementCard: View {
 struct PunchSuccessView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(SyncEngine.self) private var syncEngine
+    @Environment(KioskSettings.self) private var settings
     @Environment(\.modelContext) private var modelContext
     @Environment(\.kioskTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     /// How long the kiosk waits before resetting itself when there is
     /// nothing to acknowledge — just long enough to read your own name.
@@ -900,7 +1146,50 @@ struct PunchSuccessView: View {
     /// can't leave an older timer alive to reset the kiosk out from under it.
     @State private var dismissTask: Task<Void, Never>?
 
+    /// Coordinator clock-in: their tasks and their own QR code. Set once in
+    /// `loadIdentity`; while set, the screen holds like the announcement
+    /// gate (a button, or `acknowledgeTimeout` without a touch).
+    @State private var clockInTasks: ClockInTasks?
+
+    private struct ClockInTasks: Equatable {
+        var punchID: UUID
+        var employeeID: UUID?
+        var opened: Bool
+    }
+
     private var needsAcknowledgement: Bool { !pendingMessages.isEmpty }
+    private var holdsScreen: Bool { needsAcknowledgement || clockInTasks != nil }
+
+    // Badge reader for the coordinator clock-in hold, mirroring the welcome
+    // screen's (same setting, same focus recovery), so the next person's
+    // badge is never lost while this screen is up. Never while
+    // announcements are pending: there "Got it" stays the only way out.
+    @State private var readerWanted = true
+    @State private var readerFocused = false
+    @State private var refocusGeneration = 0
+    /// One accepted read per visit to this screen.
+    @State private var hasHandledScan = false
+    @State private var appearedAt = Date()
+
+    /// Reads this soon after the screen appears are dropped: a reader can
+    /// send the same badge twice.
+    private static let scanGrace: TimeInterval = 1.5
+
+    private var acceptsBadgeTaps: Bool {
+        clockInTasks != nil && !needsAcknowledgement && settings.acceptsWelcomeBadgeTaps
+    }
+
+    private var isOnScreen: Bool {
+        if case .punchSuccess = coordinator.mode { return true }
+        return false
+    }
+
+    private var readerActive: Binding<Bool> {
+        Binding(
+            get: { readerWanted && acceptsBadgeTaps && !hasHandledScan && isOnScreen },
+            set: { readerWanted = $0 }
+        )
+    }
 
     private var displayFirstName: String {
         if let firstName, !firstName.isEmpty { return firstName }
@@ -926,51 +1215,100 @@ struct PunchSuccessView: View {
 
             LayoutModeReader { mode, size in
                 let compact = mode == .compact
-                switch mode {
-                case .landscape:
-                    HStack(spacing: 56) {
-                        badge(size: min(240, size.height * 0.34))
+                if let clockInTasks {
+                    tasksLayout(clockInTasks, mode: mode, size: size)
+                } else {
+                    switch mode {
+                    case .landscape:
+                        HStack(spacing: 56) {
+                            badge(size: min(240, size.height * 0.34))
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 24) {
+                                    titleBlock(alignment: .leading, compact: false)
+                                    acknowledgementContent
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 40)
+                                .frame(minHeight: size.height, alignment: holdsScreen ? .top : .center)
+                            }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .onScrollPhaseChange { _, phase in
+                                if phase != .idle { tasksActivity() }
+                            }
+                            // Wider for the task list and QR code side by side.
+                            .frame(maxWidth: clockInTasks != nil ? 780 : 560)
+                        }
+                        .padding(.horizontal, 64)
+                        .frame(width: size.width, height: size.height)
+                    case .portrait, .compact:
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 24) {
-                                titleBlock(alignment: .leading, compact: false)
+                            VStack(spacing: compact ? 24 : 32) {
+                                badge(size: compact ? min(180, size.width * 0.5) : 220)
+                                titleBlock(alignment: .center, compact: compact)
                                 acknowledgementContent
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 40)
-                            .frame(minHeight: size.height, alignment: needsAcknowledgement ? .top : .center)
+                            .padding(.horizontal, compact ? 24 : 48)
+                            .padding(.vertical, compact ? 24 : 40)
+                            .frame(maxWidth: .infinity, minHeight: size.height)
                         }
                         .scrollBounceBehavior(.basedOnSize)
-                        .frame(maxWidth: 560)
-                    }
-                    .padding(.horizontal, 64)
-                    .frame(width: size.width, height: size.height)
-                case .portrait, .compact:
-                    ScrollView {
-                        VStack(spacing: compact ? 24 : 32) {
-                            badge(size: compact ? min(180, size.width * 0.5) : 220)
-                            titleBlock(alignment: .center, compact: compact)
-                            acknowledgementContent
+                        .onScrollPhaseChange { _, phase in
+                            if phase != .idle { tasksActivity() }
                         }
-                        .padding(.horizontal, compact ? 24 : 48)
-                        .padding(.vertical, compact ? 24 : 40)
-                        .frame(maxWidth: .infinity, minHeight: size.height)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
                 }
+            }
+
+            // Outside the layout switch so rotating never tears it down.
+            if acceptsBadgeTaps {
+                HiddenRFIDField(
+                    isActive: readerActive,
+                    refocusGeneration: refocusGeneration,
+                    isFocused: $readerFocused
+                ) { scanned in
+                    handleScan(scanned)
+                }
+                .frame(width: 1, height: 1)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
         .onAppear {
             show = true
-            loadIdentity()
+            appearedAt = Date()
+            hasHandledScan = false
+            readerWanted = true
+            let holdsForTasks = loadIdentity()
             // The load result is threaded through explicitly rather than
             // re-read from `pendingMessages`, so the timer length can never
             // depend on when SwiftUI publishes the state write.
-            startDismissTimer(gated: loadPendingAcknowledgements())
+            let gated = loadPendingAcknowledgements()
+            startDismissTimer(gated: gated || holdsForTasks)
+            forceRefocus()
             UIAccessibility.post(notification: .announcement, argument: "\(title). \(message)")
         }
         .onDisappear {
             dismissTask?.cancel()
             dismissTask = nil
+            readerWanted = false
+        }
+        // Coordinator clock-in: a touch restarts the 60-second hold, and
+        // re-grants reader focus if iOS dropped it.
+        .simultaneousGesture(TapGesture().onEnded {
+            tasksActivity()
+            if acceptsBadgeTaps, !readerFocused, !hasHandledScan { forceRefocus() }
+        })
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, acceptsBadgeTaps, !hasHandledScan {
+                readerWanted = true
+                forceRefocus()
+            }
+        }
+        // Best-effort, as at clock-out; the card follows the plan.
+        .task(id: clockInTasks?.punchID) {
+            guard clockInTasks != nil else { return }
+            await syncEngine.refreshShiftPlan(timeout: 2)
         }
     }
 
@@ -1021,26 +1359,183 @@ struct PunchSuccessView: View {
                 ForEach(pendingMessages) { message in
                     AnnouncementCard(message: message)
                 }
-                Button(action: acknowledge) {
-                    Text("Got it")
-                        .tracking(1)
-                }
-                .buttonStyle(PrimaryButtonStyle())
-                .frame(maxWidth: 560)
-                .accessibilityHint("Confirms you've read the announcement")
+                acknowledgeButton
             }
         }
     }
 
-    private func loadIdentity() {
+    private var acknowledgeButton: some View {
+        Button(action: acknowledge) {
+            Text("Got it")
+                .tracking(1)
+        }
+        .buttonStyle(PrimaryButtonStyle())
+        .frame(maxWidth: 560)
+        .accessibilityHint("Confirms you've read the announcement")
+    }
+
+    // MARK: - Coordinator clock-in
+
+    /// The coordinator clock-in screen. The one action button never
+    /// scrolls away: a right-hand column with the QR code in landscape, a
+    /// footer in portrait. Only the announcements and tasks scroll.
+    @ViewBuilder
+    private func tasksLayout(_ tasks: ClockInTasks, mode: LayoutMode, size: CGSize) -> some View {
+        switch mode {
+        case .landscape:
+            HStack(alignment: .top, spacing: 40) {
+                VStack(alignment: .leading, spacing: 24) {
+                    HStack(alignment: .center, spacing: 24) {
+                        badge(size: 96)
+                        titleBlock(alignment: .leading, compact: false)
+                    }
+                    ScrollView {
+                        tasksScrollContent(tasks, showsQR: false)
+                            .padding(.bottom, 24)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onScrollPhaseChange { _, phase in
+                        if phase != .idle { tasksActivity() }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(spacing: 24) {
+                    ShiftTasksClockInQR(punchID: tasks.punchID, size: 220)
+                    Spacer(minLength: 0)
+                    tasksActionButton
+                }
+                .frame(width: 280)
+            }
+            .padding(.horizontal, 48)
+            .padding(.vertical, 32)
+            .frame(width: size.width, height: size.height)
+        case .portrait, .compact:
+            let compact = mode == .compact
+            ScrollView {
+                VStack(spacing: compact ? 20 : 24) {
+                    badge(size: compact ? 96 : 120)
+                    titleBlock(alignment: .center, compact: compact)
+                    tasksScrollContent(tasks, showsQR: true)
+                }
+                .padding(.horizontal, compact ? 24 : 48)
+                .padding(.vertical, compact ? 24 : 32)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onScrollPhaseChange { _, phase in
+                if phase != .idle { tasksActivity() }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                pinnedFooter(compact: compact)
+            }
+        }
+    }
+
+    /// Pending announcements first, then the tasks.
+    private func tasksScrollContent(_ tasks: ClockInTasks, showsQR: Bool) -> some View {
+        VStack(spacing: 16) {
+            ForEach(pendingMessages) { message in
+                AnnouncementCard(message: message)
+            }
+            ShiftTasksClockInCard(
+                punchID: tasks.punchID,
+                employeeID: tasks.employeeID,
+                opened: tasks.opened,
+                showsQR: showsQR
+            )
+        }
+    }
+
+    /// "Got it" while announcements are pending (still the only early way
+    /// out), otherwise "Done".
+    @ViewBuilder
+    private var tasksActionButton: some View {
+        if needsAcknowledgement {
+            acknowledgeButton
+        } else {
+            Button(action: finishTasks) {
+                Text("Done")
+                    .tracking(1)
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .frame(maxWidth: 560)
+            .accessibilityHint("Back to the welcome screen")
+        }
+    }
+
+    private func pinnedFooter(compact: Bool) -> some View {
+        let p = theme.palette
+        return tasksActionButton
+            .padding(.horizontal, compact ? 24 : 48)
+            .padding(.top, 12)
+            .padding(.bottom, compact ? 12 : 24)
+            .frame(maxWidth: .infinity)
+            .background(
+                Rectangle()
+                    .fill(p.background)
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(p.surfaceStroke).frame(height: 1)
+                    }
+                    .ignoresSafeArea(edges: .bottom)
+            )
+    }
+
+    // MARK: - Reader
+
+    private func forceRefocus() {
+        readerWanted = true
+        refocusGeneration &+= 1
+    }
+
+    /// The next person's badge during the hold: leave for the welcome
+    /// screen and handle it exactly as a scan from there.
+    private func handleScan(_ raw: String) {
+        guard !hasHandledScan, acceptsBadgeTaps, isOnScreen,
+              Date().timeIntervalSince(appearedAt) >= Self.scanGrace,
+              !RFIDTag.normalize(raw).isEmpty else { return }
+        hasHandledScan = true
+        dismissTask?.cancel()
+        dismissTask = nil
+        coordinator.goHome()
+        PunchResolver.handle(rawScan: raw, in: modelContext, coordinator: coordinator)
+    }
+
+    /// Returns whether this is a coordinator clock-in whose tasks hold the
+    /// screen.
+    @discardableResult
+    private func loadIdentity() -> Bool {
         if let employeeID, let employee = EmployeeLookup.byID(employeeID, in: modelContext) {
             firstName = employee.firstName.trimmingCharacters(in: .whitespaces)
         }
         if let punchID {
             var descriptor = FetchDescriptor<PunchLog>(predicate: #Predicate { $0.id == punchID })
             descriptor.fetchLimit = 1
-            shiftRole = (try? modelContext.fetch(descriptor))?.first?.shiftRole
+            let punch = (try? modelContext.fetch(descriptor))?.first
+            shiftRole = punch?.shiftRole
+            if didClockIn, let punch, punch.shiftRole == .coordinator {
+                clockInTasks = ClockInTasks(
+                    punchID: punch.id,
+                    employeeID: punch.employee?.id ?? employeeID,
+                    opened: ShiftTasks.opensAtClockIn(punch, plan: syncEngine.shiftPlan, in: modelContext)
+                )
+                return true
+            }
         }
+        return false
+    }
+
+    /// A touch on a coordinator's clock-in screen restarts its hold.
+    private func tasksActivity() {
+        guard clockInTasks != nil, dismissTask != nil else { return }
+        startDismissTimer(gated: true)
+    }
+
+    private func finishTasks() {
+        dismissTask?.cancel()
+        dismissTask = nil
+        Feedback.tap()
+        coordinator.goHome()
     }
 
     // MARK: - Acknowledgement

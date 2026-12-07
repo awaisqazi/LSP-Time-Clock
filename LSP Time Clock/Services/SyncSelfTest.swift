@@ -427,7 +427,7 @@ enum SyncSelfTest {
     }
 
     static func makeInMemoryContainer() -> ModelContainer {
-        let schema = Schema([Employee.self, PunchLog.self, PendingDeletion.self, KioskMessage.self, MessageReceipt.self])
+        let schema = Schema([Employee.self, PunchLog.self, PendingDeletion.self, KioskMessage.self, MessageReceipt.self, ShiftSignoff.self])
         // swiftlint:disable:next force_try
         return try! ModelContainer(for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)])
     }
@@ -598,6 +598,23 @@ enum SyncSelfTest {
         await run("k-failed-push-does-not-overwrite-dirty-punch", failedPushKeepsLocal)
         await run("l-pending-deletion-not-resurrected", pendingDeletionNotResurrected)
         await run("m-first-failed-run-not-healthy", firstFailedRunNotHealthy)
+        await run("n-shift-tasks-rules", shiftTaskRules)
+        await run("n2-shift-tasks-missing-rpc-is-quiet", shiftTasksMissingRPC)
+        await run("n3-shift-tasks-overview", shiftTasksOverview)
+        await run("n4-shift-tasks-done-today-and-urls", shiftTasksDoneTodayAndURLs)
+        await run("n5-shift-tasks-clock-in", shiftTasksClockIn)
+        await run("n6-shift-parts-never-both", shiftPartsNeverBoth)
+        await run("n7-shift-tasks-demo-plan", shiftTasksDemoPlan)
+        await run("n8-shift-tasks-plan-day-matches-punch", shiftTasksPlanDay)
+        await run("n9-shift-tasks-card-for-any-part", shiftTasksAnyPart)
+        await run("n10-shift-signoff-params", shiftSignoffParams)
+        await run("n11-shift-tasks-tick-times", shiftTasksTickTimes)
+        await run("n12-shift-tasks-as-of", shiftTasksAsOf)
+        await run("n13-shift-draft-accumulates", shiftDraftAccumulates)
+        await run("n14-shift-draft-folds-into-final", shiftDraftFolds)
+        await run("n15-shift-local-ticks-overlay", shiftLocalOverlay)
+        await run("n16-shift-draft-params", shiftDraftParams)
+        await run("n17-shift-draft-not-pushed-while-off", shiftDraftNotPushed)
         emit("SELFTEST DONE passed=\(passed) failed=\(failed) skipped=\(skipped)")
         return (passed, failed)
     }
@@ -1339,6 +1356,564 @@ enum SyncSelfTest {
         await h.engine.syncNow()
         try expect(h.engine.health.state == .healthy, "after a good run: \(h.engine.health.state) \(h.engine.health.message)")
         return "\"\(message)\""
+    }
+
+    // MARK: (n) shift tasks: decode, applicability, defaults, done-by
+
+    static func shiftTaskRules() async throws -> String? {
+        let punch = UUID()
+        let today = ShiftTasks.chicagoDay(Date())
+        let json = """
+        { "ok": true, "today": "\(today)", "extra": { "new": 1 },
+          "assigned": [
+            { "key": "A1", "text": "Unlock doors", "when": "opening", "time": "08:00", "part": "opening" },
+            { "key": "a2", "text": "Wipe mats", "when": null, "part": "cleaning", "group_title": "Studio A", "note": "Use the blue spray" },
+            { "key": "a3", "text": "Lock up", "part": "closing" },
+            { "key": "a4", "text": "  " },
+            "not an object",
+            { "key": "a5", "text": "Restock towels", "when": null, "time": "13:05", "unknown": [1, 2] }
+          ],
+          "day": [ { "key": "a2", "name": "Ana R.", "at": "2026-12-06T15:12:00.123456+00:00" },
+                   { "key": "a2", "name": "Old", "at": "2026-12-06T14:00:00Z" } ],
+          "runs": [ { "punch_id": "\(punch.uuidString.lowercased())", "parts": ["closing"], "ticked": ["a5"], "submitted_at": null },
+                    { "punch_id": "nope" } ] }
+        """
+        guard let plan = ShiftTasks.decodePlan(Data(json.utf8)) else { throw Failure(why: "valid plan did not decode") }
+        try expect(plan.assigned.map(\.key) == ["a1", "a2", "a3", "a5"], "keys \(plan.assigned.map(\.key))")
+        try expect(plan.assigned[2].when == "closing", "missing when should fall back to part")
+        try expect(plan.runs.count == 1 && plan.runs[0].parts == ["closing"], "runs \(plan.runs)")
+        try expect(ShiftTasks.isUsable(plan), "today's plan not usable")
+        var stale = plan
+        stale.today = "2000-01-01"
+        try expect(!ShiftTasks.isUsable(stale), "old plan usable")
+
+        for bad in [#"{"ok":false,"reason":"forbidden"}"#, #"{"ok":true}"#, #"[]"#, "<html>404</html>", #"{"ok":true,"today":"6 Dec"}"#] {
+            try expect(ShiftTasks.decodePlan(Data(bad.utf8)) == nil, "decoded junk: \(bad)")
+        }
+
+        let keys = { (o: Bool, c: Bool) in ShiftTasks.applicable(plan.assigned, opened: o, closing: c).map(\.key) }
+        try expect(keys(false, false) == ["a2", "a5"], "neither: \(keys(false, false))")
+        try expect(keys(true, false) == ["a1", "a2", "a5"], "opened: \(keys(true, false))")
+        try expect(keys(false, true) == ["a2", "a3", "a5"], "closing: \(keys(false, true))")
+
+        let someone = UUID()
+        var personal = plan.assigned
+        personal[1].employeeID = someone
+        let mine = { (id: UUID?) in ShiftTasks.applicable(personal, opened: false, closing: false, employeeID: id).map(\.key) }
+        try expect(mine(someone) == ["a2", "a5"], "own personal task missing: \(mine(someone))")
+        try expect(mine(UUID()) == ["a5"] && mine(nil) == ["a5"], "someone else's personal task shown")
+
+        let fromRun = ShiftTasks.defaultParts(run: plan.runs[0], isEarliestCoordinatorToday: true, otherCoordinatorsOnClock: 2)
+        try expect(fromRun == (false, true), "run parts should win: \(fromRun)")
+        let local = ShiftTasks.defaultParts(run: nil, isEarliestCoordinatorToday: true, otherCoordinatorsOnClock: 1)
+        try expect(local == (true, false), "local defaults \(local)")
+
+        let board = ShiftTasksBoard(plan: plan, punchID: punch, opened: true, closing: false)
+        try expect(board.rows.first { $0.id == "a2" }?.done?.name == "Ana R.", "latest day entry should win")
+        try expect(board.rows.first { $0.id == "a5" }?.done != nil, "own run tick should show done")
+        try expect(board.doneCount(ticked: ["a1"]) == 3 && board.openCount(ticked: []) == 1, "counts")
+        try expect(board.tickedHere(["a1", "a2", "zz"]) == ["a1"], "ticked here \(board.tickedHere(["a1", "a2", "zz"]))")
+
+        try expect(ShiftTasks.detailLine(plan.assigned[1]) == "Studio A · Use the blue spray", "detail \(ShiftTasks.detailLine(plan.assigned[1]) ?? "nil")")
+        try expect(ShiftTasks.displayTime("08:00") == "8:00 AM" && ShiftTasks.displayTime("13:05") == "1:05 PM"
+                   && ShiftTasks.displayTime("00:30") == "12:30 AM" && ShiftTasks.displayTime("x") == nil, "times")
+        try expect(ShiftTasks.cleanNote("  \n ") == nil && ShiftTasks.cleanNote(String(repeating: "x", count: 2_000))?.count == 1_500, "note")
+
+        try expect(ShiftTasks.signoffOutcome(Data(#"{"ok":true,"already":true}"#.utf8)) == .accepted, "ok")
+        try expect(ShiftTasks.signoffOutcome(Data(#"{"ok":false,"reason":"bad-punch"}"#.utf8)) == .rejected("bad-punch"), "bad-punch")
+        try expect(ShiftTasks.signoffOutcome(Data(#"{"ok":false,"reason":"forbidden"}"#.utf8)) == .retryLater, "forbidden")
+        try expect(ShiftTasks.signoffOutcome(Data("junk".utf8)) == .retryLater, "junk")
+        return nil
+    }
+
+    // MARK: (n2) RPCs not deployed: sign-off stays queued, run stays clean
+
+    static func shiftTasksMissingRPC() async throws -> String? {
+        let h = Harness()
+        defer { h.cleanup() }
+        h.server.script("POST", SupabaseRPC.shiftPlan, status: 404)
+        h.server.script("POST", SupabaseRPC.shiftSignoff, status: 404)
+        let signoff = ShiftSignoff(punchID: UUID(), opened: true, closing: false, doneKeys: ["a1"], note: nil)
+        h.context.insert(signoff)
+        try h.context.save()
+        await h.engine.syncNow()
+        try expect(signoff.needsSync && signoff.rejectedReason == nil, "sign-off left the queue")
+        try expect(h.engine.lastRun?.outcome == .ok, "outcome \(String(describing: h.engine.lastRun?.outcome)) failures \(h.engine.lastRun?.failures ?? [])")
+        try expect(h.engine.shiftPlan == nil, "plan cached from a 404")
+        return nil
+    }
+
+    // MARK: (n3-n7) idle overview, done today, URLs, clock-in, parts, demo
+
+    private static func overviewPlan(employeeID: UUID, otherID: UUID, punch: UUID) -> ShiftPlan {
+        func t(_ key: String, _ when: String?, employee: UUID? = nil, time: String? = nil) -> ShiftTask {
+            ShiftTask(key: key, text: "Task \(key)", note: nil, time: time, when: when, part: nil, groupTitle: nil, employeeID: employee)
+        }
+        return ShiftPlan(
+            today: ShiftTasks.chicagoDay(Date()),
+            assigned: [
+                t("c1", "closing"), t("s1", nil, time: "09:00"), t("o1", "opening"), t("s2", nil),
+                t("p1", nil, employee: employeeID), t("o2", "opening"), t("p2", "closing", employee: otherID),
+                t("s3", nil),
+            ],
+            day: [ShiftTaskDone(key: "o1", name: "Ana R.", at: Date()),
+                  ShiftTaskDone(key: "p1", name: "Bea C.", at: Date())],
+            runs: [ShiftTaskRun(punchID: UUID(), parts: ["opening"], ticked: ["s2"], submittedAt: nil),
+                   ShiftTaskRun(punchID: punch, parts: [], ticked: ["s3"], submittedAt: nil)],
+            fetchedAt: Date()
+        )
+    }
+
+    static func shiftTasksOverview() async throws -> String? {
+        let me = UUID(), other = UUID(), punch = UUID()
+        let plan = overviewPlan(employeeID: me, otherID: other, punch: punch)
+        let overview = ShiftTasksOverview(plan: plan)
+        try expect(overview.sections.map(\.group) == [.opening, .shift, .closing], "groups \(overview.sections.map(\.group))")
+        try expect(overview.sections.map(\.group.title) == ["Opening", "Every shift", "Closing"], "titles")
+        try expect(overview.rows.map(\.id) == ["o1", "o2", "s1", "s2", "s3", "c1"], "order \(overview.rows.map(\.id))")
+        try expect(!overview.rows.contains { $0.id.hasPrefix("p") }, "personal task listed")
+        // o1 by the day list, s2 and s3 only through runs.
+        try expect(overview.total == 6 && overview.doneCount == 3 && overview.openCount == 3,
+                   "counts \(overview.total) \(overview.doneCount) \(overview.openCount)")
+        try expect(overview.rows.first { $0.id == "s2" }?.done == ShiftTaskDone(key: "s2", name: nil, at: nil), "run-only tick")
+        try expect(overview.nextOpen(limit: 2).map(\.id) == ["o2", "s1"], "next \(overview.nextOpen(limit: 2).map(\.id))")
+        try expect(overview.nextOpen(limit: 9).map(\.id) == ["o2", "s1", "c1"], "next all")
+        try expect(overview.progressLine == "3 of 6 done today", overview.progressLine)
+
+        var onlyShift = plan
+        onlyShift.assigned = plan.assigned.filter { $0.when == nil && $0.employeeID == nil }
+        try expect(ShiftTasksOverview(plan: onlyShift).sections.map(\.group) == [.shift], "empty groups kept")
+        var personalOnly = plan
+        personalOnly.assigned = plan.assigned.filter { $0.employeeID != nil }
+        try expect(ShiftTasksOverview.usable(personalOnly) == nil, "personal-only plan shown")
+        var old = plan
+        old.today = "2000-01-01"
+        try expect(ShiftTasksOverview.usable(old) == nil && ShiftTasksOverview.usable(nil) == nil, "stale plan shown")
+        try expect(ShiftTasksOverview.usable(plan) == overview, "usable plan")
+        return nil
+    }
+
+    static func shiftTasksDoneTodayAndURLs() async throws -> String? {
+        let punch = UUID()
+        let plan = overviewPlan(employeeID: UUID(), otherID: UUID(), punch: punch)
+        let done = ShiftTasks.doneToday(plan: plan)
+        try expect(Set(done.keys) == ["o1", "p1", "s2", "s3"], "keys \(done.keys.sorted())")
+        try expect(done["o1"]?.name == "Ana R." && done["s2"]?.name == nil && done["s2"]?.at == nil, "entries")
+        // The day list wins over a run tick of the same key.
+        var both = plan
+        both.runs[0].ticked.append("o1")
+        try expect(ShiftTasks.doneToday(plan: both)["o1"]?.name == "Ana R.", "day entry lost to a run")
+        // doneBy still only counts this punch's own run.
+        let mine = ShiftTasks.doneBy(plan: plan, punchID: punch)
+        try expect(Set(mine.keys) == ["o1", "p1", "s3"], "doneBy \(mine.keys.sorted())")
+
+        try expect(ShiftTasks.checklistURL().absoluteString == "https://latinasweatproject.com/checklist/", "base \(ShiftTasks.checklistURL())")
+        let id = UUID(uuidString: "A1B2C3D4-0000-4000-8000-ABCDEF012345")!
+        let personal = ShiftTasks.checklistURL(punchID: id).absoluteString
+        try expect(personal == "https://latinasweatproject.com/checklist/?punch=a1b2c3d4-0000-4000-8000-abcdef012345", personal)
+        return nil
+    }
+
+    static func shiftTasksClockIn() async throws -> String? {
+        let me = UUID(), other = UUID(), punch = UUID()
+        let plan = overviewPlan(employeeID: me, otherID: other, punch: punch)
+        let opened = ShiftTasksClockIn(plan: plan, punchID: punch, employeeID: me, opened: true)
+        try expect(opened.opening.map(\.id) == ["o1", "o2"], "opening \(opened.opening.map(\.id))")
+        // Plan order is kept: the personal task stays where the lead put it.
+        try expect(opened.shift.map(\.id) == ["s1", "s2", "p1", "s3"], "shift \(opened.shift.map(\.id))")
+        try expect(opened.closing.map(\.id) == ["c1"], "closing \(opened.closing.map(\.id))")
+        // Own run tick and the day list count; another run's tick does not.
+        try expect(opened.shift.first { $0.id == "s3" }?.isDone == true, "own run tick")
+        try expect(opened.shift.first { $0.id == "s2" }?.isDone == false, "other run tick counted")
+        try expect(opened.shift.first { $0.id == "p1" }?.done?.name == "Bea C.", "personal done")
+
+        let midDay = ShiftTasksClockIn(plan: plan, punchID: punch, employeeID: me, opened: false)
+        try expect(midDay.opening.isEmpty && midDay.closing.map(\.id) == ["c1"], "not opened")
+        let someoneElse = ShiftTasksClockIn(plan: plan, punchID: punch, employeeID: other, opened: false)
+        try expect(!someoneElse.shift.contains { $0.id == "p1" }, "someone else's task shown")
+        try expect(someoneElse.closing.map(\.id) == ["c1", "p2"], "own closing task \(someoneElse.closing.map(\.id))")
+        let nobody = ShiftTasksClockIn(plan: plan, punchID: punch, employeeID: nil, opened: false)
+        try expect(!nobody.shift.contains { $0.id == "p1" } && nobody.closing.map(\.id) == ["c1"], "no employee")
+        return nil
+    }
+
+    static func shiftPartsNeverBoth() async throws -> String? {
+        let bothRun = ShiftTaskRun(punchID: UUID(), parts: ["opening", "closing"], ticked: [], submittedAt: nil)
+        try expect(ShiftTasks.defaultParts(run: bothRun, isEarliestCoordinatorToday: true, otherCoordinatorsOnClock: 0) == (false, true),
+                   "both-parts run should read as closing")
+        try expect(ShiftTasks.defaultParts(run: nil, isEarliestCoordinatorToday: true, otherCoordinatorsOnClock: 0) == (false, true),
+                   "local both should be closing only")
+        for run in [nil, bothRun] {
+            for earliest in [false, true] {
+                for others in [0, 1, 3] {
+                    let parts = ShiftTasks.defaultParts(run: run, isEarliestCoordinatorToday: earliest, otherCoordinatorsOnClock: others)
+                    try expect(!(parts.opened && parts.closing), "both true for \(String(describing: run)) \(earliest) \(others)")
+                }
+            }
+        }
+        try expect(ShiftPart(opened: true, closing: true) == .closing && ShiftPart(opened: false, closing: false) == .midDay
+                   && ShiftPart(opened: true, closing: false) == .opening, "ShiftPart init")
+        try expect(ShiftPart.allCases.allSatisfy { !($0.opened && $0.closing) }, "part with both")
+        var form = ShiftTasksForm()
+        form.part = .closing
+        try expect(form.closing && !form.opened, "form flags")
+
+        // Clock-in: opening from the earliest-punch rule, or from the run.
+        try expect(ShiftTasks.opensAtClockIn(run: nil, isEarliestCoordinatorToday: true), "earliest opens")
+        try expect(!ShiftTasks.opensAtClockIn(run: nil, isEarliestCoordinatorToday: false), "later does not open")
+        try expect(!ShiftTasks.opensAtClockIn(run: bothRun, isEarliestCoordinatorToday: true), "both-parts run should not open")
+        let openRun = ShiftTaskRun(punchID: UUID(), parts: ["opening"], ticked: [], submittedAt: nil)
+        try expect(ShiftTasks.opensAtClockIn(run: openRun, isEarliestCoordinatorToday: false), "opening run")
+        let midRun = ShiftTaskRun(punchID: UUID(), parts: [], ticked: [], submittedAt: nil)
+        try expect(!ShiftTasks.opensAtClockIn(run: midRun, isEarliestCoordinatorToday: true), "mid-day run opens")
+
+        // The store-backed rule: the first coordinator punch today opens.
+        // Fixed times at the studio's midday, so this can't straddle
+        // midnight.
+        let now = chicagoDate(2026, 3, 10, 12, 0)
+        let container = makeInMemoryContainer()
+        let context = container.mainContext
+        let employee = Employee(rfidTag: "selftest-parts", firstName: "Test", lastName: "Coordinator", email: "t@example.com",
+                                photoFileName: "", isActive: true, profileRole: .coordinator)
+        context.insert(employee)
+        let first = PunchLog(employee: employee, clockInTime: now.addingTimeInterval(-60), shiftRole: .coordinator, scheduledClasses: 0)
+        let second = PunchLog(employee: employee, clockInTime: now, shiftRole: .coordinator, scheduledClasses: 0)
+        context.insert(first)
+        context.insert(second)
+        try context.save()
+        try expect(ShiftTasks.isEarliestCoordinatorToday(first, in: context, now: now), "first not earliest")
+        try expect(!ShiftTasks.isEarliestCoordinatorToday(second, in: context, now: now), "second earliest")
+        try expect(ShiftTasks.opensAtClockIn(first, plan: nil, in: context, now: now)
+                   && !ShiftTasks.opensAtClockIn(second, plan: nil, in: context, now: now),
+                   "clock-in opening rule")
+        return nil
+    }
+
+    /// A fixed wall-clock time in the studio's time zone.
+    private static func chicagoDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int, _ second: Int = 0) -> Date {
+        ShiftTasks.chicagoCalendar.date(from: DateComponents(
+            year: year, month: month, day: day, hour: hour, minute: minute, second: second
+        ))!
+    }
+
+    static func shiftTasksDemoPlan() async throws -> String? {
+        let bea = UUID()
+        let now = chicagoDate(2026, 3, 10, 12, 0)
+        let plan = ShiftTasksDemo.plan(now: now, coordinatorID: bea)
+        try expect(ShiftTasks.isUsable(plan, now: now), "demo plan not usable on its own day")
+        let shared = plan.assigned.filter { $0.employeeID == nil }
+        try expect((9...11).contains(shared.count), "shared \(shared.count)")
+        try expect(Set(shared.map { ShiftTaskGroup($0) }) == Set(ShiftTaskGroup.allCases), "groups")
+        try expect(shared.filter { $0.time != nil }.count == 2, "times")
+        try expect(shared.contains { $0.note != nil }, "note")
+        try expect(shared.contains { $0.text.count > 100 }, "long text")
+        try expect(plan.assigned.filter { $0.employeeID == bea }.count == 1, "personal")
+        let overview = ShiftTasksOverview(plan: plan)
+        try expect(overview.doneCount == 3, "done \(overview.doneCount)")
+        try expect(Set(plan.day.compactMap(\.name)) == ["Ana R.", "Luz M."], "names")
+        try expect(plan.day.allSatisfy { ($0.at ?? .distantFuture) <= now }, "done in the future")
+        try expect(Set(plan.assigned.map(\.key)).count == plan.assigned.count, "duplicate keys")
+        // Just after the studio's midnight: done times stay on the plan's
+        // day and never after `now`.
+        let justAfter = chicagoDate(2026, 3, 10, 0, 0, 30)
+        let early = ShiftTasksDemo.plan(now: justAfter, coordinatorID: bea)
+        try expect(ShiftTasks.isUsable(early, now: justAfter), "early demo plan not usable")
+        try expect(early.day.allSatisfy { ($0.at ?? .distantFuture) <= justAfter && ShiftTasks.chicagoDay($0.at!) == early.today },
+                   "early done times \(early.day.map(\.at))")
+        return nil
+    }
+
+    // MARK: (n8-n12) plan day, any part, sign-off params, tick times, as of
+
+    private static func task(_ key: String, _ when: String?, employee: UUID? = nil) -> ShiftTask {
+        ShiftTask(key: key, text: "Task \(key)", note: nil, time: nil, when: when, part: nil, groupTitle: nil, employeeID: employee)
+    }
+
+    static func shiftTasksPlanDay() async throws -> String? {
+        let plan = ShiftPlan(today: "2026-03-10", assigned: [task("s1", nil)], day: [], runs: [], fetchedAt: chicagoDate(2026, 3, 10, 0, 5))
+        try expect(!ShiftTasks.planMatchesPunch(plan, clockIn: chicagoDate(2026, 3, 9, 23, 30)), "yesterday's punch matched today's plan")
+        try expect(ShiftTasks.planMatchesPunch(plan, clockIn: chicagoDate(2026, 3, 10, 0, 0)), "punch at midnight")
+        try expect(ShiftTasks.planMatchesPunch(plan, clockIn: chicagoDate(2026, 3, 10, 23, 59)), "late punch")
+        // 03:00 UTC on the 11th is 22:00 on the 10th in Chicago.
+        let utc = ISO8601DateFormatter().date(from: "2026-03-11T03:00:00Z")!
+        try expect(ShiftTasks.planMatchesPunch(plan, clockIn: utc), "UTC day used instead of Chicago")
+        try expect(!ShiftTasks.planMatchesPunch(plan, clockIn: chicagoDate(2026, 3, 11, 0, 1)), "tomorrow's punch")
+        return nil
+    }
+
+    static func shiftTasksAnyPart() async throws -> String? {
+        let me = UUID(), other = UUID()
+        func plan(_ assigned: [ShiftTask]) -> ShiftPlan {
+            ShiftPlan(today: "2026-03-10", assigned: assigned, day: [], runs: [], fetchedAt: Date())
+        }
+        // Only opening and closing tasks: the mid-day board is empty, the
+        // card must still show so "Closing" can be picked.
+        let ends = plan([task("o1", "opening"), task("c1", "closing")])
+        let midDay = ShiftTasksBoard(plan: ends, punchID: UUID(), employeeID: me, opened: false, closing: false)
+        try expect(midDay.rows.isEmpty, "mid-day rows \(midDay.rows.map(\.id))")
+        try expect(ShiftTasks.hasTasksForAnyPart(ends, employeeID: me), "opening and closing only")
+        try expect(ShiftTasks.hasTasksForAnyPart(plan([task("c1", "closing")]), employeeID: nil), "closing only")
+        try expect(ShiftTasks.hasTasksForAnyPart(plan([task("p1", nil, employee: me)]), employeeID: me), "own task")
+        try expect(!ShiftTasks.hasTasksForAnyPart(plan([task("p1", "closing", employee: other)]), employeeID: me), "someone else's task")
+        try expect(!ShiftTasks.hasTasksForAnyPart(plan([]), employeeID: me), "empty plan")
+        return nil
+    }
+
+    /// Encodes like `SupabaseAPI` (dates as `SupabaseDate`) and reads it back
+    /// as a JSON object.
+    private static func wireObject(_ params: ShiftSignoffParams) throws -> [String: Any] {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(SupabaseDate.string(from: date))
+        }
+        let data = try encoder.encode(params)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Failure(why: "params are not an object")
+        }
+        return object
+    }
+
+    static func shiftSignoffParams() async throws -> String? {
+        let punch = UUID()
+        let signedAt = chicagoDate(2026, 3, 10, 18, 0)
+
+        // A stored row with both flags goes up as closing only.
+        let both = ShiftSignoff(punchID: punch, opened: true, closing: true, doneKeys: ["a1"], note: nil, signedAt: signedAt)
+        let bothParams = ShiftSignoffParams(signoff: both, slug: "lsp")
+        try expect(!bothParams.opened && bothParams.closing, "both flags sent as \(bothParams.opened) \(bothParams.closing)")
+        let opening = ShiftSignoff(punchID: punch, opened: true, closing: false, doneKeys: [], note: nil, signedAt: signedAt)
+        let openingParams = ShiftSignoffParams(signoff: opening, slug: "lsp")
+        try expect(openingParams.opened && !openingParams.closing, "opening")
+
+        // No tick times: exactly the seven keys sent before, no p_done_at.
+        try expect(both.doneAtData == nil && both.doneAt.isEmpty, "times on a row without any")
+        let plain = try wireObject(bothParams)
+        try expect(Set(plain.keys) == ["p_slug", "p_punch_id", "p_opened", "p_closing", "p_done", "p_skip_note", "p_at"],
+                   "keys \(plain.keys.sorted())")
+        try expect(plain["p_opened"] as? Bool == false && plain["p_closing"] as? Bool == true, "wire flags")
+
+        // Times only for keys in p_done; UTC, fractional seconds, Z.
+        let tickA = Date(timeIntervalSince1970: 1_773_165_065.125)
+        let timed = ShiftSignoff(punchID: punch, opened: false, closing: false, doneKeys: ["a1", "a2"], note: nil,
+                                 signedAt: signedAt, doneAt: ["a1": tickA, "zz": signedAt])
+        let wire = try wireObject(ShiftSignoffParams(signoff: timed, slug: "lsp"))
+        guard let doneAt = wire["p_done_at"] as? [String: String] else { throw Failure(why: "p_done_at missing") }
+        try expect(Set(doneAt.keys) == ["a1"], "p_done_at keys \(doneAt.keys.sorted())")
+        let stamp = doneAt["a1"] ?? ""
+        try expect(stamp == "2026-03-10T17:51:05.125Z", "stamp \(stamp)")
+        try expect(stamp.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$"#, options: .regularExpression) != nil, "format \(stamp)")
+        // Times for keys not in p_done alone: argument omitted.
+        let stray = ShiftSignoff(punchID: punch, opened: false, closing: false, doneKeys: ["a1"], note: nil,
+                                 signedAt: signedAt, doneAt: ["zz": signedAt])
+        try expect(try wireObject(ShiftSignoffParams(signoff: stray, slug: "lsp"))["p_done_at"] == nil, "p_done_at for unsent keys")
+
+        // Survives a save and a fetch from a fresh context.
+        let container = makeInMemoryContainer()
+        container.mainContext.insert(timed)
+        container.mainContext.insert(both)
+        try container.mainContext.save()
+        let fresh = ModelContext(container)
+        let fetched = try fresh.fetch(FetchDescriptor<ShiftSignoff>())
+        let timedID = timed.id, bothID = both.id
+        guard let reread = fetched.first(where: { $0.id == timedID }),
+              let rereadBoth = fetched.first(where: { $0.id == bothID }) else { throw Failure(why: "rows not fetched") }
+        try expect(reread.doneAt == ["a1": tickA, "zz": signedAt], "round trip \(reread.doneAt)")
+        try expect(rereadBoth.doneAt.isEmpty && rereadBoth.doneAtData == nil, "empty round trip")
+        let rewire = try wireObject(ShiftSignoffParams(signoff: reread, slug: "lsp"))
+        try expect((rewire["p_done_at"] as? [String: String]) == ["a1": "2026-03-10T17:51:05.125Z"], "wire after round trip")
+        return nil
+    }
+
+    static func shiftTasksTickTimes() async throws -> String? {
+        let punch = UUID()
+        let plan = ShiftPlan(
+            today: "2026-03-10",
+            assigned: [task("o1", "opening"), task("s1", nil), task("s2", nil), task("c1", "closing")],
+            day: [ShiftTaskDone(key: "s2", name: "Ana R.", at: chicagoDate(2026, 3, 10, 9, 0))],
+            runs: [],
+            fetchedAt: chicagoDate(2026, 3, 10, 9, 0)
+        )
+        let t1 = chicagoDate(2026, 3, 10, 14, 0), t2 = chicagoDate(2026, 3, 10, 14, 5)
+        var form = ShiftTasksForm()
+        form.part = .closing
+        form.toggle("s1", at: t1)
+        try expect(form.ticked == ["s1"] && form.tickedAt == ["s1": t1], "tick sets a time")
+        form.toggle("c1", at: t2)
+        form.toggle("s1", at: t2)
+        try expect(form.ticked == ["c1"] && form.tickedAt == ["c1": t2], "untick clears its time \(form.tickedAt)")
+        form.toggle("s1", at: t2)
+
+        // A box already done today carries no time, even if toggled.
+        form.toggle("s2", at: t2)
+        let closing = ShiftTasksBoard(plan: plan, punchID: punch, opened: false, closing: true)
+        let done = closing.tickedHere(form.ticked)
+        try expect(Set(done) == ["s1", "c1"], "sent \(done)")
+        try expect(ShiftTasks.doneTimes(form.tickedAt, done: done) == ["s1": t2, "c1": t2], "times \(ShiftTasks.doneTimes(form.tickedAt, done: done))")
+
+        // Switching the shift choice invents nothing and drops keys that
+        // are no longer sent.
+        form.part = .opening
+        let opening = ShiftTasksBoard(plan: plan, punchID: punch, opened: true, closing: false)
+        let openingDone = opening.tickedHere(form.ticked)
+        try expect(Set(openingDone) == ["s1"], "opening sent \(openingDone)")
+        try expect(ShiftTasks.doneTimes(form.tickedAt, done: openingDone) == ["s1": t2], "opening times")
+        try expect(ShiftTasks.doneTimes([:], done: openingDone).isEmpty, "time invented")
+        return nil
+    }
+
+    static func shiftTasksAsOf() async throws -> String? {
+        let now = chicagoDate(2026, 3, 10, 10, 0)
+        let format: (Date) -> String = { _ in "9:41 AM" }
+        let line = "3 of 10 done today"
+        try expect(ShiftTasks.withFreshness(line, fetchedAt: now.addingTimeInterval(-10 * 60), now: now, formatTime: format) == line, "fresh")
+        try expect(ShiftTasks.withFreshness(line, fetchedAt: now.addingTimeInterval(-15 * 60), now: now, formatTime: format) == line, "exactly 15 minutes")
+        let old = ShiftTasks.withFreshness(line, fetchedAt: now.addingTimeInterval(-16 * 60), now: now, formatTime: format)
+        try expect(old == "3 of 10 done today · as of 9:41 AM", old)
+        try expect(!old.contains("\u{2014}") && !old.contains("\u{2013}") && !old.contains(" - "), "dash in \(old)")
+        return nil
+    }
+
+    // MARK: (n13-n17) mid-shift saves
+
+    static func shiftDraftAccumulates() async throws -> String? {
+        let t1 = chicagoDate(2026, 3, 10, 10, 0), t2 = chicagoDate(2026, 3, 10, 11, 0), t3 = chicagoDate(2026, 3, 10, 12, 0)
+        let first = ShiftTasks.updatedDraft(nil, saving: ShiftTicks(keys: ["s1", "o1"], times: ["s1": t1, "o1": t1]))
+        try expect(first == ShiftTicks(keys: ["s1", "o1"], times: ["s1": t1, "o1": t1]), "first save \(first)")
+        // Second save: s1 again (later time), s2 new, s3 new without a time.
+        let second = ShiftTasks.updatedDraft(first, saving: ShiftTicks(keys: ["s1", "s2", "s3"], times: ["s1": t3, "s2": t2]))
+        try expect(second.keys == ["s1", "o1", "s2", "s3"], "union \(second.keys)")
+        try expect(second.times == ["s1": t1, "o1": t1, "s2": t2], "first time kept \(second.times)")
+        try expect(ShiftTasks.shortName(first: " Ana ", last: "rivera") == "Ana R.", "short name")
+        try expect(ShiftTasks.shortName(first: "Ana", last: "") == "Ana" && ShiftTasks.shortName(first: "", last: "R") == nil, "short name edges")
+        return nil
+    }
+
+    static func shiftDraftFolds() async throws -> String? {
+        let punch = UUID()
+        let t1 = chicagoDate(2026, 3, 10, 10, 0), t2 = chicagoDate(2026, 3, 10, 17, 0)
+        let draftTicks = ShiftTicks(keys: ["s1", "o1"], times: ["s1": t1, "o1": t1])
+        let now = ShiftTicks(keys: ["c1"], times: ["c1": t2])
+        let folded = ShiftTasks.foldDraft(draftTicks, intoFinal: now)
+        try expect(folded.keys == ["s1", "o1", "c1"] && folded.times == ["s1": t1, "o1": t1, "c1": t2], "fold \(folded)")
+        try expect(ShiftTasks.foldDraft(nil, intoFinal: now) == now, "no draft")
+
+        // In the store: one draft, then the clock-out fold leaves one final row.
+        let container = makeInMemoryContainer()
+        let context = container.mainContext
+        let draft = ShiftSignoff(punchID: punch, opened: false, closing: false, doneKeys: draftTicks.keys, note: nil,
+                                 signedAt: t1, doneAt: draftTicks.times, isFinal: false, doneByName: "Bea C.")
+        context.insert(draft)
+        try context.save()
+        let fromStore = ShiftTicks(keys: draft.doneKeys, times: draft.doneAt)
+        let final = ShiftTasks.foldDraft(fromStore, intoFinal: now)
+        context.insert(ShiftSignoff(punchID: punch, opened: false, closing: true, doneKeys: final.keys, note: nil,
+                                    signedAt: t2, doneAt: final.times, doneByName: "Bea C."))
+        context.delete(draft)
+        try context.save()
+        let rows = try ModelContext(container).fetch(FetchDescriptor<ShiftSignoff>())
+        try expect(rows.count == 1 && rows[0].isFinal, "rows \(rows.count) final \(rows.map(\.isFinal))")
+        try expect(rows[0].doneKeys == ["s1", "o1", "c1"] && rows[0].doneAt == ["s1": t1, "o1": t1, "c1": t2], "final row \(rows[0].doneKeys)")
+        return nil
+    }
+
+    static func shiftLocalOverlay() async throws -> String? {
+        let punch = UUID()
+        let morning = chicagoDate(2026, 3, 10, 9, 0)
+        let plan = ShiftPlan(
+            today: "2026-03-10",
+            assigned: [task("o1", "opening"), task("s1", nil), task("s2", nil), task("c1", "closing")],
+            day: [ShiftTaskDone(key: "o1", name: "Ana R.", at: morning)],
+            runs: [],
+            fetchedAt: morning
+        )
+        let t1 = chicagoDate(2026, 3, 10, 11, 0), t2 = chicagoDate(2026, 3, 10, 12, 0)
+        let local = [
+            ShiftLocalTicks(punchID: punch, name: "Bea C.", keys: ["s1", "o1", "zz"], times: ["s1": t2], savedAt: t2),
+            ShiftLocalTicks(punchID: punch, name: "Bea C.", keys: ["s1", "s2"], times: ["s1": t1], savedAt: t2),
+            // Yesterday's row never counts.
+            ShiftLocalTicks(punchID: punch, name: "Old R.", keys: ["c1"], times: [:], savedAt: chicagoDate(2026, 3, 9, 20, 0)),
+        ]
+        let overlaid = ShiftTasks.overlay(plan, local: local)
+        let overview = ShiftTasksOverview(plan: overlaid)
+        let done = Dictionary(uniqueKeysWithValues: overview.rows.compactMap { row in row.done.map { (row.id, $0) } })
+        try expect(done["o1"] == ShiftTaskDone(key: "o1", name: "Ana R.", at: morning), "server entry lost \(String(describing: done["o1"]))")
+        try expect(done["s1"] == ShiftTaskDone(key: "s1", name: "Bea C.", at: t1), "earliest local tick \(String(describing: done["s1"]))")
+        try expect(done["s2"] == ShiftTaskDone(key: "s2", name: "Bea C.", at: t2), "save time used \(String(describing: done["s2"]))")
+        try expect(done["c1"] == nil, "yesterday's row counted")
+        try expect(overview.total == 4 && overview.doneCount == 3, "counts \(overview.doneCount) of \(overview.total)")
+        try expect(overlaid.day.filter { $0.key == "o1" }.count == 1, "duplicate day entry")
+        try expect(ShiftTasksCard.doneLabel(done["s1"]!).hasPrefix("Done, Bea C. "), ShiftTasksCard.doneLabel(done["s1"]!))
+        // Every key done locally still caps at the total.
+        let all = ShiftTasks.overlay(plan, local: [ShiftLocalTicks(punchID: punch, name: nil, keys: ["o1", "s1", "s2", "c1", "s1"], times: [:], savedAt: t2)])
+        let capped = ShiftTasksOverview(plan: all)
+        try expect(capped.doneCount == capped.total && capped.total == 4, "capped \(capped.doneCount) of \(capped.total)")
+        // The clock-out board sees saved ticks as done (read only).
+        let board = ShiftTasksBoard(plan: overlaid, punchID: punch, opened: true, closing: false)
+        try expect(board.tickedHere(["s1", "s2", "c1"]).isEmpty, "saved ticks sendable again \(board.tickedHere(["s1", "s2", "c1"]))")
+        try expect(ShiftTasks.overlay(plan, local: []) == plan, "empty overlay changed the plan")
+        return nil
+    }
+
+    static func shiftDraftParams() async throws -> String? {
+        let punch = UUID()
+        let t1 = chicagoDate(2026, 3, 10, 11, 0), t2 = chicagoDate(2026, 3, 10, 12, 0)
+        let final = ShiftSignoff(punchID: punch, opened: true, closing: false, doneKeys: ["s1"], note: "Ran out of towels", signedAt: t2)
+        let finalWire = try wireObject(ShiftSignoffParams(signoff: final, slug: "lsp"))
+        try expect(Set(finalWire.keys) == ["p_slug", "p_punch_id", "p_opened", "p_closing", "p_done", "p_skip_note", "p_at"],
+                   "final keys \(finalWire.keys.sorted())")
+        try expect(finalWire["p_opened"] as? Bool == true && finalWire["p_skip_note"] as? String == "Ran out of towels", "final values")
+
+        // A draft that somehow holds a part and a note still goes as a
+        // plain save.
+        let draft = ShiftSignoff(punchID: punch, opened: true, closing: true, doneKeys: ["s1", "s2"], note: "x",
+                                 signedAt: t2, doneAt: ["s1": t1], isFinal: false)
+        let draftWire = try wireObject(ShiftSignoffParams(signoff: draft, slug: "lsp"))
+        try expect(draftWire["p_submit"] as? Bool == false, "p_submit \(String(describing: draftWire["p_submit"]))")
+        try expect(draftWire["p_opened"] as? Bool == false && draftWire["p_closing"] as? Bool == false, "draft parts")
+        try expect(draftWire["p_skip_note"] is NSNull, "draft note \(String(describing: draftWire["p_skip_note"]))")
+        try expect((draftWire["p_done"] as? [String]) == ["s1", "s2"], "draft done")
+        try expect((draftWire["p_done_at"] as? [String: String]) == ["s1": SupabaseDate.string(from: t1)], "draft done_at")
+        try expect(draftWire["p_at"] as? String == SupabaseDate.string(from: t2), "draft at")
+        return nil
+    }
+
+    static func shiftDraftNotPushed() async throws -> String? {
+        let h = Harness()
+        defer { h.cleanup() }
+        h.server.script("POST", SupabaseRPC.shiftPlan, status: 404)
+        let punch = UUID()
+        let draft = ShiftSignoff(punchID: punch, opened: false, closing: false, doneKeys: ["s1"], note: nil,
+                                 signedAt: chicagoDate(2026, 3, 10, 11, 0), isFinal: false)
+        h.context.insert(draft)
+        try h.context.save()
+        func signoffPosts() -> Int {
+            h.server.requests.filter { $0.method == "POST" && $0.table == SupabaseRPC.shiftSignoff }.count
+        }
+
+        // Ship state: the draft is never sent and stays queued.
+        try expect(!SupabaseConfig.midShiftSaveIsLive, "mid-shift save switched on before the server has it")
+        await h.engine.syncNow()
+        try expect(signoffPosts() == 0, "draft sent with the flag off (\(signoffPosts()))")
+        try expect(draft.needsSync && draft.rejectedReason == nil && !draft.isDeleted, "draft changed")
+        await h.engine.pushShiftSignoffs(sendDrafts: false)
+        try expect(signoffPosts() == 0, "draft sent on a direct push")
+
+        // A final row next to it is still sent, and only it.
+        h.server.script("POST", SupabaseRPC.shiftSignoff, status: 404)
+        let final = ShiftSignoff(punchID: punch, opened: false, closing: true, doneKeys: ["s1"], note: nil,
+                                 signedAt: chicagoDate(2026, 3, 10, 18, 0))
+        h.context.insert(final)
+        try h.context.save()
+        await h.engine.pushShiftSignoffs(sendDrafts: false)
+        try expect(signoffPosts() == 1, "final sign-off posts \(signoffPosts())")
+
+        // Flag on: the draft (earlier) goes first.
+        h.server.script("POST", SupabaseRPC.shiftSignoff, status: 404)
+        await h.engine.pushShiftSignoffs(sendDrafts: true)
+        try expect(signoffPosts() == 2, "draft not sent with the flag on (\(signoffPosts()))")
+        try expect(draft.needsSync && !draft.isFinal, "draft after a 404")
+        return nil
     }
 }
 #endif

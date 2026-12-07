@@ -33,7 +33,10 @@ struct ContentView: View {
         .task {
             // Simulator/test seeding — only with `-seedDemoRoster`, only
             // into an empty store, never in Release builds.
-            DemoRosterSeeder.seedIfRequested(in: modelContext)
+            // `-shiftTasksDemo` seeds its own in-memory store at launch.
+            if !ShiftTasksDemo.isActive {
+                DemoRosterSeeder.seedIfRequested(in: modelContext)
+            }
             seedDemoMessagesIfRequested()
             // Simulator automation can't deliver a fast triple-tap on the
             // logo, so tests may jump straight to the (real) PIN screen.
@@ -47,11 +50,12 @@ struct ContentView: View {
     #if DEBUG
     /// `-seedDemoMessages`: two long studio-wide announcements for checking
     /// the welcome banner and announcement cards in the simulator. Only
-    /// into a store with no announcements, and only when cloud sync is off,
-    /// so nothing fake can ever reach the portal.
+    /// into a store with no announcements, and only when cloud sync is off
+    /// (or in `-shiftTasksDemo`, whose store is in memory and whose engine
+    /// is inert), so nothing fake can ever reach the portal.
     private func seedDemoMessagesIfRequested() {
         guard ProcessInfo.processInfo.arguments.contains("-seedDemoMessages"),
-              !SupabaseConfig.isConfigured,
+              ShiftTasksDemo.isActive || !SupabaseConfig.isConfigured,
               ((try? modelContext.fetchCount(FetchDescriptor<KioskMessage>())) ?? 0) == 0
         else { return }
         let samples = [
@@ -145,7 +149,7 @@ struct ContentView: View {
 
 #Preview {
     let container = try! ModelContainer(
-        for: Employee.self, PunchLog.self, PendingDeletion.self, KioskMessage.self, MessageReceipt.self,
+        for: Employee.self, PunchLog.self, PendingDeletion.self, KioskMessage.self, MessageReceipt.self, ShiftSignoff.self,
         configurations: ModelConfiguration(isStoredInMemoryOnly: true)
     )
     ContentView()

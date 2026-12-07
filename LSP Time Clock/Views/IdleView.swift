@@ -26,6 +26,7 @@ struct IdleView: View {
     @State private var refocusGeneration = 0
     /// Re-entrancy guard: one accepted read per visit to this screen.
     @State private var hasHandledScan = false
+    @State private var showsChecklist = false
 
     private var acceptsBadgeTaps: Bool { settings.acceptsWelcomeBadgeTaps }
 
@@ -50,6 +51,7 @@ struct IdleView: View {
                 case .compact: compact(size: size)
                 }
             }
+            ShiftTasksChecklistOverlay(isPresented: $showsChecklist)
 
             // Kept outside the layout switch so it has one stable identity:
             // rotating never tears the field down, so focus survives.
@@ -106,6 +108,7 @@ struct IdleView: View {
         HStack(spacing: 0) {
             brandPanel(isLandscape: true)
                 .frame(width: size.width * 0.5, height: size.height)
+                .overlay { ShiftTasksIdlePanel(placement: .brandPanel, showsList: $showsChecklist) }
 
             actionPanel(clockSize: 84, showsLogo: theme.assets.heroImage != nil, bodyLines: 2)
                 .padding(.horizontal, 48)
@@ -119,7 +122,8 @@ struct IdleView: View {
         let hasHero = theme.assets.heroImage != nil
         return VStack(spacing: 0) {
             brandPanel(isLandscape: false)
-                .frame(height: hasHero ? size.height * 0.42 : size.height * 0.34)
+                .frame(height: hasHero ? size.height * 0.42 : size.height * 0.30)
+                .overlay { ShiftTasksIdlePanel(placement: .brandPanel, showsList: $showsChecklist) }
 
             actionPanel(clockSize: 96, showsLogo: hasHero, bodyLines: 3)
                 .padding(.horizontal, 56)
@@ -136,7 +140,9 @@ struct IdleView: View {
             logo(size: min(120, size.width * 0.32))
             eyebrow(size: 12)
             WelcomeClock(clockSize: min(64, size.width * 0.16), dateSize: 13, alignment: .center)
+                .modifier(AdminEntryGesture())
             AnnouncementBanner(bodyLines: 2, compact: true)
+            ShiftTasksIdlePanel(placement: .compact, showsList: $showsChecklist)
             Spacer(minLength: 0)
             primaryAction(compact: true)
             hint(compact: true)
@@ -173,7 +179,9 @@ struct IdleView: View {
             }
             Spacer(minLength: 0)
             WelcomeClock(clockSize: clockSize, dateSize: 18, alignment: .center)
+                .modifier(AdminEntryGesture())
             AnnouncementBanner(bodyLines: bodyLines, compact: false)
+            ShiftTasksIdlePanel(placement: .actionPanel, showsList: $showsChecklist)
             Spacer(minLength: 0)
             VStack(spacing: 14) {
                 primaryAction(compact: false)
@@ -202,6 +210,9 @@ struct IdleView: View {
             }
         }
         .frame(maxWidth: .infinity)
+        // The mark is small in this arrangement, so the whole row (and the
+        // clock) opens admin, not just the 64 pt logo.
+        .modifier(AdminEntryGesture())
     }
 
     private func logo(size: CGFloat) -> some View {
@@ -210,12 +221,8 @@ struct IdleView: View {
             .interpolation(.high)
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
-            .contentShape(Rectangle())
             // Hidden admin entry: triple-tap the logo.
-            .onTapGesture(count: 3) {
-                Feedback.tap()
-                coordinator.go(to: .adminPIN)
-            }
+            .modifier(AdminEntryGesture())
             .accessibilityLabel("Latina Sweat Project")
             .accessibilityAddTraits(.isImage)
     }
@@ -485,5 +492,20 @@ private struct AnnouncementBanner: View {
                         .stroke(p.accent.opacity(0.45), lineWidth: 1)
                 )
         )
+    }
+}
+
+/// Hidden admin entry: triple-tap. Applied to the logo, the logo row and the
+/// clock so the target stays generous whichever theme or orientation is up.
+private struct AdminEntryGesture: ViewModifier {
+    @Environment(AppCoordinator.self) private var coordinator
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onTapGesture(count: 3) {
+                Feedback.tap()
+                coordinator.go(to: .adminPIN)
+            }
     }
 }

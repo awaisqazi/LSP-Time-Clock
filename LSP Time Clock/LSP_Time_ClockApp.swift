@@ -35,6 +35,23 @@ struct LSP_Time_ClockApp: App {
             _syncEngine = State(initialValue: SyncSelfTest.makeInertEngine(container: container))
             return
         }
+        // `-shiftTasksDemo`: the normal kiosk on an in-memory store with an
+        // inert, unconfigured engine (no network, Keychain or real store),
+        // the demo roster and an invented shift-task plan for today.
+        if ShiftTasksDemo.isActive {
+            let container = SyncSelfTest.makeInMemoryContainer()
+            sharedModelContainer = container
+            isRunningSyncSelfTest = false
+            let coordinator = AppCoordinator()
+            let engine = SyncSelfTest.makeInertEngine(container: container)
+            ShiftTasksDemo.install(in: container, engine: engine)
+            coordinator.onReturnHome = { [weak engine] in
+                engine?.requestSync()
+            }
+            _coordinator = State(initialValue: coordinator)
+            _syncEngine = State(initialValue: engine)
+            return
+        }
         #endif
         isRunningSyncSelfTest = false
 
@@ -44,6 +61,7 @@ struct LSP_Time_ClockApp: App {
             PendingDeletion.self,
             KioskMessage.self,
             MessageReceipt.self,
+            ShiftSignoff.self,
         ])
         let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         let container: ModelContainer

@@ -492,6 +492,14 @@ actor SupabaseAPI {
         )
     }
 
+    /// `POST rest/v1/rpc/<function>`: calls a Postgres function and hands
+    /// back its raw JSON answer for the caller to decode as leniently as it
+    /// needs. A function that isn't deployed answers 404 (`.http`).
+    func rpc<T: Encodable & Sendable>(_ function: String, params: T) async throws -> Data {
+        let body = try encode(params)
+        return try await restData(method: "POST", table: "rpc/\(function)", query: [], body: body, prefer: nil)
+    }
+
     // MARK: - Plumbing
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {

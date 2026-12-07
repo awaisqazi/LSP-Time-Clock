@@ -17,6 +17,22 @@ nonisolated enum SupabaseConfig {
 
     static let defaultDeviceEmail = "timeclock-kiosk@latinasweatproject.com"
 
+    /// Studio operations manual the coordinators' assigned tasks come from
+    /// (`studio-dev` is the website's throwaway test copy).
+    static let studioOpsSlug = "studio"
+
+    /// The coordinators' phone checklist. Takes `?punch=<punch uuid>` to
+    /// open one coordinator's own checklist (see `ShiftTasks.checklistURL`).
+    static let checklistURL = URL(string: "https://latinasweatproject.com/checklist/")!
+
+    /// Whether a coordinator's mid-shift save ("Save and keep working") is
+    /// sent on its own, as `studio_ops_kiosk_signoff` with `p_submit: false`.
+    /// MUST stay false until the website side confirms that argument is
+    /// live: until then drafts stay on the iPad and reach the server folded
+    /// into the final sign-off at clock-out, and every request is exactly
+    /// what it was before mid-shift saves existed.
+    static let midShiftSaveIsLive = false
+
     /// How far back an incremental pull reaches behind the stored watermark
     /// until that watermark has settled. Covers a row stamped by a BEFORE
     /// trigger at time T but committed a little later, after we had already

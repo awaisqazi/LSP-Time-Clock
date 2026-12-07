@@ -13,6 +13,12 @@ nonisolated enum SupabaseTable {
     static let deletions = "deletions"
 }
 
+/// Postgres functions the kiosk calls through `rest/v1/rpc/…`.
+nonisolated enum SupabaseRPC {
+    static let shiftPlan = "studio_ops_kiosk_plan"
+    static let shiftSignoff = "studio_ops_kiosk_signoff"
+}
+
 // MARK: - Inbound rows
 //
 // Every field except the primary key is optional. PostgREST will happily
@@ -306,5 +312,191 @@ nonisolated struct KioskStatusPush: Encodable, Sendable {
             try c.encode(osVersion, forKey: .osVersion)
             try c.encode(credentialStorage, forKey: .credentialStorage)
         }
+    }
+}
+
+// MARK: - Shift tasks (studio ops kiosk RPCs)
+//
+// Decoded field by field with `try?`: these functions live in another
+// repo's migration, and an answer this build doesn't expect must read as
+// "no plan", never as a crash or a failed sync.
+
+nonisolated private extension KeyedDecodingContainer {
+    func lenient<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
+        (try? decodeIfPresent(type, forKey: key)) ?? nil
+    }
+}
+
+/// `studio_ops_kiosk_plan` answer.
+nonisolated struct ShiftPlanWire: Decodable {
+    var ok: Bool?
+    var today: String?
+    var assigned: [Lenient<AssignedTask>]?
+    var day: [Lenient<DoneEntry>]?
+    var runs: [Lenient<Run>]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, today, assigned, day, runs
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, .ok)
+        today = c.lenient(String.self, .today)
+        assigned = c.lenient([Lenient<AssignedTask>].self, .assigned)
+        day = c.lenient([Lenient<DoneEntry>].self, .day)
+        runs = c.lenient([Lenient<Run>].self, .runs)
+    }
+
+    nonisolated struct AssignedTask: Decodable {
+        var key: String?
+        var text: String?
+        var note: String?
+        var time: String?
+        var when: String?
+        /// False for an older answer with no `when` key at all.
+        var hasWhen: Bool
+        var part: String?
+        var groupTitle: String?
+        /// Null or absent: the task is for anyone.
+        var employeeID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case key, text, note, time, when, part
+            case groupTitle = "group_title"
+            case employeeID = "employee_id"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            key = c.lenient(String.self, .key)
+            text = c.lenient(String.self, .text)
+            note = c.lenient(String.self, .note)
+            time = c.lenient(String.self, .time)
+            when = c.lenient(String.self, .when)
+            hasWhen = c.contains(.when)
+            part = c.lenient(String.self, .part)
+            groupTitle = c.lenient(String.self, .groupTitle)
+            employeeID = c.lenient(String.self, .employeeID)
+        }
+    }
+
+    nonisolated struct DoneEntry: Decodable {
+        var key: String?
+        var name: String?
+        var at: String?
+
+        enum CodingKeys: String, CodingKey { case key, name, at }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            key = c.lenient(String.self, .key)
+            name = c.lenient(String.self, .name)
+            at = c.lenient(String.self, .at)
+        }
+    }
+
+    nonisolated struct Run: Decodable {
+        var punchID: String?
+        var parts: [Lenient<String>]?
+        var ticked: [Lenient<String>]?
+        var submittedAt: String?
+
+        enum CodingKeys: String, CodingKey {
+            case parts, ticked
+            case punchID = "punch_id"
+            case submittedAt = "submitted_at"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            punchID = c.lenient(String.self, .punchID)
+            parts = c.lenient([Lenient<String>].self, .parts)
+            ticked = c.lenient([Lenient<String>].self, .ticked)
+            submittedAt = c.lenient(String.self, .submittedAt)
+        }
+    }
+}
+
+nonisolated struct ShiftPlanParams: Encodable, Sendable {
+    let slug: String
+
+    enum CodingKeys: String, CodingKey {
+        case slug = "p_slug"
+    }
+}
+
+/// `studio_ops_kiosk_signoff` parameters. The first seven keys are always
+/// sent (nulls included): PostgREST picks the function by its argument
+/// list. `p_done_at` is optional on the server and only sent when some box
+/// was ticked on the kiosk, so a sign-off without tick times is
+/// byte-for-byte the request it always was.
+nonisolated struct ShiftSignoffParams: Encodable, Sendable {
+    let slug: String
+    let punchID: UUID
+    let opened: Bool
+    let closing: Bool
+    let done: [String]
+    let skipNote: String?
+    let at: Date
+    /// Tick time per key; only keys in `done` are ever sent.
+    var doneAt: [String: Date] = [:]
+    /// `p_submit`: only ever set (to false) for a mid-shift save while
+    /// `SupabaseConfig.midShiftSaveIsLive`. Nil leaves the key out, so a
+    /// final sign-off never carries it.
+    var submit: Bool? = nil
+
+    /// `p_done_at` as sent: key to ISO 8601 UTC with fractional seconds,
+    /// only for keys in `done`; nil (argument omitted) when empty.
+    var doneAtWire: [String: String]? {
+        let sent = Set(done)
+        var wire: [String: String] = [:]
+        for (key, date) in doneAt where sent.contains(key) {
+            wire[key] = SupabaseDate.string(from: date)
+        }
+        return wire.isEmpty ? nil : wire
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case slug = "p_slug"
+        case punchID = "p_punch_id"
+        case opened = "p_opened"
+        case closing = "p_closing"
+        case done = "p_done"
+        case skipNote = "p_skip_note"
+        case at = "p_at"
+        case doneAt = "p_done_at"
+        case submit = "p_submit"
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(slug, forKey: .slug)
+        try c.encode(punchID.uuidString.lowercased(), forKey: .punchID)
+        try c.encode(opened, forKey: .opened)
+        try c.encode(closing, forKey: .closing)
+        try c.encode(done, forKey: .done)
+        try c.encode(skipNote, forKey: .skipNote)
+        try c.encode(at, forKey: .at)
+        if let doneAtWire {
+            try c.encode(doneAtWire, forKey: .doneAt)
+        }
+        if let submit {
+            try c.encode(submit, forKey: .submit)
+        }
+    }
+}
+
+/// `studio_ops_kiosk_signoff` answer; only the verdict matters here.
+nonisolated struct ShiftSignoffAnswer: Decodable, Sendable {
+    var ok: Bool?
+    var reason: String?
+
+    enum CodingKeys: String, CodingKey { case ok, reason }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, .ok)
+        reason = c.lenient(String.self, .reason)
     }
 }
