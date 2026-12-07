@@ -30,6 +30,8 @@ nonisolated final class FakeSupabaseServer: SyncTransport, @unchecked Sendable {
     private var failingPatches: [String: Int] = [:]
     private var offlineAfter: (table: String, remaining: Int)?
     private var scripted: [(method: String, table: String, status: Int, retryAfter: String?)] = []
+    private var rpcAnswers: [(function: String, status: Int, body: String)] = []
+    private var _rpcCalls: [(function: String, params: [String: Any])] = []
     private var issuedAccess: Set<String> = []
     private var validRefresh: Set<String> = []
     private var tokenCounter = 0
@@ -77,6 +79,12 @@ nonisolated final class FakeSupabaseServer: SyncTransport, @unchecked Sendable {
     /// Simulates the network dropping mid-pull: after `count` more GETs on
     /// `table` succeed, every request fails at the transport level.
     func goOffline(afterGets count: Int, on table: String) { locked { offlineAfter = (table, count) } }
+    /// The next call to `function` answers `body` with `status`, and its
+    /// parameters are kept in `rpcCalls`.
+    func answerRPC(_ function: String, status: Int = 200, body: String) {
+        locked { rpcAnswers.append((function, status, body)) }
+    }
+    var rpcCalls: [(function: String, params: [String: Any])] { locked { _rpcCalls } }
     func script(_ method: String, _ table: String, status: Int, retryAfter: String? = nil) {
         locked { scripted.append((method, table, status, retryAfter)) }
     }
@@ -175,6 +183,13 @@ nonisolated final class FakeSupabaseServer: SyncTransport, @unchecked Sendable {
             return respond(url: url, 401, #"{"message":"JWT expired"}"#)
         }
 
+        if method == "POST", let i = rpcAnswers.firstIndex(where: { $0.function == table }) {
+            let entry = rpcAnswers.remove(at: i)
+            let params = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            _rpcCalls.append((table, params))
+            log(method, table, query, entry.status, 0)
+            return respond(url: url, entry.status, entry.body)
+        }
         if let i = scripted.firstIndex(where: { $0.method == method && $0.table == table }) {
             let entry = scripted.remove(at: i)
             log(method, table, query, entry.status, 0)
@@ -613,8 +628,44 @@ enum SyncSelfTest {
         await run("n13-shift-draft-accumulates", shiftDraftAccumulates)
         await run("n14-shift-draft-folds-into-final", shiftDraftFolds)
         await run("n15-shift-local-ticks-overlay", shiftLocalOverlay)
-        await run("n16-shift-draft-params", shiftDraftParams)
-        await run("n17-shift-draft-not-pushed-while-off", shiftDraftNotPushed)
+        await run("n16-shift-tick-params", shiftTickParams)
+        await run("n17-shift-tick-missing-keeps-draft", shiftTickMissing)
+        await run("n18-shift-plan-run-ticks-decode", shiftPlanRunTicks)
+        await run("n19-shift-draft-undo-and-retick", shiftDraftUndo)
+        await run("n20-shift-fold-minus-undone", shiftFoldMinusUndone)
+        await run("n21-shift-overlay-undo", shiftOverlayUndo)
+        await run("n22-shift-apply-tick", shiftApplyTick)
+        await run("n23-shift-tick-accepted-and-undo-only", shiftTickAccepted)
+        await run("n24-shift-tick-rejected-and-retry", shiftTickRejected)
+        await run("st1-shift-admin-decode", stDecode)
+        await run("st2-shift-admin-applies-on", stAppliesOn)
+        await run("st3-shift-admin-week-helpers", stWeekHelpers)
+        await run("st4-shift-admin-wording", stWording)
+        await run("st5-shift-admin-form", stForm)
+        await run("st6-shift-admin-planner-table", stPlannerTable)
+        await run("st7-shift-admin-planner-all-none-mixed-group", stPlannerTicks)
+        await run("st8-shift-admin-live-request-shapes", stLiveRequests)
+        await run("st9-shift-admin-live-failures", stLiveFailures)
+        await run("st10-shift-admin-stand-in-rules", stStandInRules)
+        await run("st11-shift-admin-model-add-edit-override", stModelAddEdit)
+        await run("st12-shift-admin-model-remove-and-bring-back", stModelRemove)
+        await run("st13-shift-admin-model-changed-reopens-editor", stModelChanged)
+        await run("st14-shift-admin-model-dropped-connection", stModelDropped)
+        await run("st15-shift-admin-model-partial-all", stModelPartial)
+        await run("st16-shift-admin-model-badge-step", stModelBadge)
+        await run("st17-shift-admin-model-past-day", stModelPastDay)
+        await run("st18-shift-admin-model-cannot-edit-states", stModelStates)
+        await run("st19-shift-admin-model-remove-precheck", stModelRemoveCheck)
+        await run("st20-shift-admin-model-waiting-ticks", stModelTicks)
+        await run("st21-shift-admin-demo-content", stDemoContent)
+        await run("st22-shift-admin-writes-sent-once", stWritesSentOnce)
+        await run("st23-shift-admin-discard-moves", stModelDiscardMoves)
+        await run("st24-shift-admin-not-switched-on-stays", stModelNotSwitchedOnStays)
+        await run("st25-shift-admin-history-not-on-timer", stModelHistoryReads)
+        await run("st26-shift-admin-read-waits-for-sheet", stModelReadWaitsForSheet)
+        await run("st27-shift-admin-repeat-scan-ignored", stModelRepeatScan)
+        await run("st28-shift-admin-char-length", stCharLength)
+        await run("st29-shift-admin-leave-asks", stModelLeaveAsks)
         emit("SELFTEST DONE passed=\(passed) failed=\(failed) skipped=\(skipped)")
         return (passed, failed)
     }
@@ -1661,7 +1712,7 @@ enum SyncSelfTest {
 
     /// Encodes like `SupabaseAPI` (dates as `SupabaseDate`) and reads it back
     /// as a JSON object.
-    private static func wireObject(_ params: ShiftSignoffParams) throws -> [String: Any] {
+    private static func wireObject<P: Encodable>(_ params: P) throws -> [String: Any] {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
@@ -1855,64 +1906,1775 @@ enum SyncSelfTest {
         return nil
     }
 
-    static func shiftDraftParams() async throws -> String? {
-        let punch = UUID()
+    static func shiftTickParams() async throws -> String? {
+        let punch = UUID(uuidString: "A1B2C3D4-0000-4000-8000-ABCDEF012345")!
         let t1 = chicagoDate(2026, 3, 10, 11, 0), t2 = chicagoDate(2026, 3, 10, 12, 0)
+
+        // Done and undone kept apart (a key in both is sent as done);
+        // p_done_at only for keys in p_done.
+        let both = ShiftTickParams(slug: "lsp", punchID: punch, done: ["a", "b"], undone: ["b", "c"], at: t2,
+                                   doneAt: ["a": t1, "c": t1, "z": t1])
+        let wire = try wireObject(both)
+        try expect(Set(wire.keys) == ["p_slug", "p_punch_id", "p_done", "p_undone", "p_at", "p_done_at"], "keys \(wire.keys.sorted())")
+        try expect(wire["p_punch_id"] as? String == "a1b2c3d4-0000-4000-8000-abcdef012345", "punch id")
+        try expect((wire["p_done"] as? [String]) == ["a", "b"] && (wire["p_undone"] as? [String]) == ["c"], "done / undone")
+        try expect((wire["p_done_at"] as? [String: String]) == ["a": SupabaseDate.string(from: t1)], "done_at \(String(describing: wire["p_done_at"]))")
+        try expect(wire["p_at"] as? String == SupabaseDate.string(from: t2), "at")
+
+        // Nothing undone: p_undone left out; nothing done: p_done empty,
+        // no p_done_at.
+        let plain = try wireObject(ShiftTickParams(slug: "lsp", punchID: punch, done: ["a"], undone: [], at: t2))
+        try expect(Set(plain.keys) == ["p_slug", "p_punch_id", "p_done", "p_at"], "plain keys \(plain.keys.sorted())")
+        let undoOnly = try wireObject(ShiftTickParams(slug: "lsp", punchID: punch, done: [], undone: ["a"], at: t2, doneAt: ["a": t1]))
+        try expect((undoOnly["p_done"] as? [String]) == [] && undoOnly["p_done_at"] == nil && (undoOnly["p_undone"] as? [String]) == ["a"],
+                   "undo only \(undoOnly)")
+
+        // From a stored draft.
+        let draft = ShiftSignoff(punchID: punch, opened: true, closing: true, doneKeys: ["s1"], note: "x",
+                                 signedAt: t2, doneAt: ["s1": t1], isFinal: false, undoneKeys: ["o1"])
+        let fromDraft = try wireObject(ShiftTickParams(signoff: draft, slug: "lsp"))
+        try expect((fromDraft["p_done"] as? [String]) == ["s1"] && (fromDraft["p_undone"] as? [String]) == ["o1"], "draft params")
+        try expect(fromDraft["p_opened"] == nil && fromDraft["p_skip_note"] == nil && fromDraft["p_submit"] == nil, "draft carries sign-off keys")
+
+        // The sign-off request is what it always was: seven keys, no p_submit.
         let final = ShiftSignoff(punchID: punch, opened: true, closing: false, doneKeys: ["s1"], note: "Ran out of towels", signedAt: t2)
         let finalWire = try wireObject(ShiftSignoffParams(signoff: final, slug: "lsp"))
         try expect(Set(finalWire.keys) == ["p_slug", "p_punch_id", "p_opened", "p_closing", "p_done", "p_skip_note", "p_at"],
                    "final keys \(finalWire.keys.sorted())")
-        try expect(finalWire["p_opened"] as? Bool == true && finalWire["p_skip_note"] as? String == "Ran out of towels", "final values")
-
-        // A draft that somehow holds a part and a note still goes as a
-        // plain save.
-        let draft = ShiftSignoff(punchID: punch, opened: true, closing: true, doneKeys: ["s1", "s2"], note: "x",
-                                 signedAt: t2, doneAt: ["s1": t1], isFinal: false)
-        let draftWire = try wireObject(ShiftSignoffParams(signoff: draft, slug: "lsp"))
-        try expect(draftWire["p_submit"] as? Bool == false, "p_submit \(String(describing: draftWire["p_submit"]))")
-        try expect(draftWire["p_opened"] as? Bool == false && draftWire["p_closing"] as? Bool == false, "draft parts")
-        try expect(draftWire["p_skip_note"] is NSNull, "draft note \(String(describing: draftWire["p_skip_note"]))")
-        try expect((draftWire["p_done"] as? [String]) == ["s1", "s2"], "draft done")
-        try expect((draftWire["p_done_at"] as? [String: String]) == ["s1": SupabaseDate.string(from: t1)], "draft done_at")
-        try expect(draftWire["p_at"] as? String == SupabaseDate.string(from: t2), "draft at")
         return nil
     }
 
-    static func shiftDraftNotPushed() async throws -> String? {
+    /// A harness signed in and idle, with no plan.
+    private static func signedInHarness() async -> Harness {
         let h = Harness()
-        defer { h.cleanup() }
         h.server.script("POST", SupabaseRPC.shiftPlan, status: 404)
+        await h.engine.syncNow()
+        h.server.resetLog()
+        return h
+    }
+
+    private static func posts(_ h: Harness, _ function: String) -> Int {
+        h.server.requests.filter { $0.method == "POST" && $0.table == function }.count
+    }
+
+    private static let tickOK = #"{"ok":true,"run_id":"11111111-2222-4333-8444-555555555555","submitted":false,"ticks":{"s3":"2026-03-10T16:00:00.000Z"},"kiosk_ticked":["s3"]}"#
+    private static let signoffOK = #"{"ok":true,"run_id":"11111111-2222-4333-8444-555555555555","assigned_count":3,"assigned_done":2,"already":false}"#
+
+    static func shiftTickMissing() async throws -> String? {
+        let h = await signedInHarness()
+        defer { h.cleanup() }
+        let t0 = chicagoDate(2026, 3, 10, 12, 0)
+        let draft = ShiftSignoff(punchID: UUID(), opened: false, closing: false, doneKeys: ["s1"], note: nil,
+                                 signedAt: chicagoDate(2026, 3, 10, 10, 0), isFinal: false)
+        let other = ShiftSignoff(punchID: UUID(), opened: false, closing: true, doneKeys: ["c1"], note: nil,
+                                 signedAt: chicagoDate(2026, 3, 10, 11, 0))
+        h.context.insert(draft)
+        h.context.insert(other)
+        try h.context.save()
+
+        // Function not found: the draft waits, the other punch's final goes.
+        h.server.script("POST", SupabaseRPC.shiftTick, status: 404)
+        h.server.answerRPC(SupabaseRPC.shiftSignoff, body: signoffOK)
+        await h.engine.pushShiftSignoffs(now: t0)
+        try expect(posts(h, SupabaseRPC.shiftTick) == 1 && posts(h, SupabaseRPC.shiftSignoff) == 1,
+                   "posts tick \(posts(h, SupabaseRPC.shiftTick)) signoff \(posts(h, SupabaseRPC.shiftSignoff))")
+        try expect(draft.needsSync && draft.rejectedReason == nil && !draft.isDeleted, "draft dropped after a 404")
+        try expect(!other.needsSync && other.rejectedReason == nil, "final row of another punch not sent")
+
+        // Inside the back-off: not tried again.
+        await h.engine.pushShiftSignoffs(now: t0.addingTimeInterval(60))
+        try expect(posts(h, SupabaseRPC.shiftTick) == 1, "tick retried inside the back-off")
+
+        // After it: tried, and accepted.
+        h.server.answerRPC(SupabaseRPC.shiftTick, body: tickOK)
+        await h.engine.pushShiftSignoffs(now: t0.addingTimeInterval(SyncEngine.shiftTickRetryInterval + 1))
+        try expect(posts(h, SupabaseRPC.shiftTick) == 2 && !draft.needsSync && !draft.isDeleted, "draft after the back-off")
+        return nil
+    }
+
+    static func shiftPlanRunTicks() async throws -> String? {
+        let punch = "a1b2c3d4-0000-4000-8000-abcdef012345"
+        let withTicks = Data(#"""
+        {"ok":true,"today":"2026-03-10","assigned":[],"day":[],
+         "runs":[{"punch_id":"\#(punch)","parts":[],"ticked":["S1"],"submitted_at":null,
+                  "ticks":{"S1":"2026-03-10T16:00:00.000Z","bad":"nope"},"kiosk_ticked":["S1"]}]}
+        """#.utf8)
+        guard let plan = ShiftTasks.decodePlan(withTicks), let run = plan.runs.first else { throw Failure(why: "plan with ticks") }
+        try expect(run.ticked == ["s1"] && run.kioskTicked == ["s1"], "keys \(run.ticked) \(run.kioskTicked)")
+        try expect(run.ticks == ["s1": SupabaseDate.parse("2026-03-10T16:00:00.000Z")!], "ticks \(run.ticks)")
+
+        let older = Data(#"""
+        {"ok":true,"today":"2026-03-10","assigned":[],"day":[],
+         "runs":[{"punch_id":"\#(punch)","parts":["opening"],"ticked":["s1"],"submitted_at":null}]}
+        """#.utf8)
+        guard let oldPlan = ShiftTasks.decodePlan(older), let oldRun = oldPlan.runs.first else { throw Failure(why: "older answer") }
+        try expect(oldRun.ticks.isEmpty && oldRun.kioskTicked.isEmpty && oldRun.ticked == ["s1"], "older answer run")
+
+        // A cache file written before these fields existed still loads.
+        var cached = try JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as! [String: Any]
+        var runs = cached["runs"] as! [[String: Any]]
+        runs[0].removeValue(forKey: "ticks")
+        runs[0].removeValue(forKey: "kioskTicked")
+        cached["runs"] = runs
+        let url = FileManager.default.temporaryDirectory.appending(path: "selftest-plan-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try JSONSerialization.data(withJSONObject: cached).write(to: url)
+        let store = ShiftPlanStore(url: url)
+        guard let loaded = store.plan else { throw Failure(why: "old cache file did not load") }
+        try expect(loaded.runs.first?.ticked == ["s1"] && loaded.runs.first?.ticks == [:] && loaded.runs.first?.kioskTicked == [],
+                   "old cache run \(String(describing: loaded.runs.first))")
+        // And the current format round-trips.
+        try expect(try JSONDecoder().decode(ShiftPlan.self, from: JSONEncoder().encode(plan)) == plan, "round trip")
+        return nil
+    }
+
+    static func shiftDraftUndo() async throws -> String? {
+        let t1 = chicagoDate(2026, 3, 10, 10, 0), t2 = chicagoDate(2026, 3, 10, 11, 0), t3 = chicagoDate(2026, 3, 10, 12, 0)
+        let first = ShiftTasks.updatedDraft(nil, saving: ShiftTicks(keys: ["s1", "s2"], times: ["s1": t1, "s2": t1]))
+        // Take s1 back.
+        let second = ShiftTasks.updatedDraft(first, saving: ShiftTicks(keys: [], times: [:], undone: ["s1"]))
+        try expect(second == ShiftTicks(keys: ["s2"], times: ["s2": t1], undone: ["s1"]), "undo \(second)")
+        // Tick s1 again, and s3: the pending undo clears, s1 has its new time.
+        let third = ShiftTasks.updatedDraft(second, saving: ShiftTicks(keys: ["s1", "s3"], times: ["s1": t3, "s3": t2]))
+        try expect(third == ShiftTicks(keys: ["s2", "s1", "s3"], times: ["s2": t1, "s1": t3, "s3": t2], undone: []), "re-tick \(third)")
+        // An undo with no draft (the tick came from the server's kiosk_ticked).
+        let fresh = ShiftTasks.updatedDraft(nil, saving: ShiftTicks(keys: [], times: [:], undone: ["o1"]))
+        try expect(fresh == ShiftTicks(keys: [], times: [:], undone: ["o1"]), "undo without a draft \(fresh)")
+        for ticks in [first, second, third, fresh] {
+            try expect(Set(ticks.keys).isDisjoint(with: ticks.undone), "done and undone share a key in \(ticks)")
+        }
+        return nil
+    }
+
+    static func shiftFoldMinusUndone() async throws -> String? {
+        let t1 = chicagoDate(2026, 3, 10, 10, 0), t2 = chicagoDate(2026, 3, 10, 17, 0)
+        let draft = ShiftTicks(keys: ["s1", "s2"], times: ["s1": t1, "s2": t1], undone: ["o1"])
+        let now = ShiftTicks(keys: ["c1"], times: ["c1": t2], undone: ["s2"])
+        let folded = ShiftTasks.foldDraft(draft, intoFinal: now)
+        try expect(folded.keys == ["s1", "c1"] && folded.times == ["s1": t1, "c1": t2], "final keys \(folded)")
+        try expect(folded.undone == ["o1", "s2"], "still to take back \(folded.undone)")
+        // Taken back earlier, ticked again at clock-out: sent as done.
+        let again = ShiftTasks.foldDraft(draft, intoFinal: ShiftTicks(keys: ["o1"], times: ["o1": t2]))
+        try expect(again.keys.contains("o1") && again.undone.isEmpty, "re-ticked at clock-out \(again)")
+        // The undo-only row the screen writes.
+        let undoOnly = ShiftSignoff(punchID: UUID(), opened: false, closing: false, doneKeys: [], note: nil,
+                                    signedAt: t2.addingTimeInterval(-0.001), isFinal: false, undoneKeys: folded.undone)
+        try expect(undoOnly.isUndoOnly && undoOnly.localTicks.undone == ["o1", "s2"], "undo-only row")
+        let final = ShiftSignoff(punchID: UUID(), opened: false, closing: false, doneKeys: [], note: nil, signedAt: t2, undoneKeys: ["x"])
+        try expect(!final.isUndoOnly && final.localTicks.undone.isEmpty, "final row treated as an undo")
+        return nil
+    }
+
+    static func shiftOverlayUndo() async throws -> String? {
+        let punch = UUID(), other = UUID()
+        let t1 = chicagoDate(2026, 3, 10, 9, 0), t2 = chicagoDate(2026, 3, 10, 9, 30), t3 = chicagoDate(2026, 3, 10, 10, 0)
+        let plan = ShiftPlan(
+            today: "2026-03-10",
+            assigned: [task("s1", nil), task("s2", nil), task("o1", nil), task("c1", nil), task("x1", nil)],
+            day: [ShiftTaskDone(key: "s1", name: "Bea C.", at: t1),
+                  ShiftTaskDone(key: "s2", name: "Ana R.", at: t2),
+                  ShiftTaskDone(key: "o1", name: "Bea C.", at: t3),
+                  ShiftTaskDone(key: "x1", name: "Bea C.", at: t3)],
+            runs: [ShiftTaskRun(punchID: punch, parts: [], ticked: ["s1", "x1"], submittedAt: nil,
+                                ticks: ["s1": t1, "x1": t1], kioskTicked: ["s1", "x1"]),
+                   ShiftTaskRun(punchID: other, parts: [], ticked: ["s2"], submittedAt: nil, ticks: ["s2": t2], kioskTicked: [])],
+            fetchedAt: t1
+        )
+        let local = [ShiftLocalTicks(punchID: punch, name: "Bea C.", keys: ["c1"], times: [:], savedAt: t3,
+                                     undone: ["s1", "s2", "o1", "x1"])]
+        let overlaid = ShiftTasks.overlay(plan, local: local)
+        let dayKeys = Set(overlaid.day.map(\.key))
+        // s1: own tick (time matches). o1: no run time, same name. Both go.
+        try expect(!dayKeys.contains("s1") && !dayKeys.contains("o1"), "own ticks kept \(dayKeys.sorted())")
+        // s2: Ana's entry stays. x1: the run's time differs from the day entry, so it is not ours to drop.
+        try expect(dayKeys.contains("s2") && dayKeys.contains("x1"), "someone else's entry removed \(dayKeys.sorted())")
+        try expect(dayKeys.contains("c1"), "local tick not laid on")
+        let run = overlaid.run(for: punch)
+        try expect(run?.ticked == [] && run?.kioskTicked == [] && run?.ticks == [:], "run \(String(describing: run))")
+        try expect(overlaid.run(for: other) == plan.run(for: other), "another punch's run changed")
+        // A key undone and done in local rows of one punch ends undone here.
+        let mixed = ShiftTasks.overlay(plan, local: local + [ShiftLocalTicks(punchID: punch, name: "Bea C.", keys: ["o1"], times: [:], savedAt: t1)])
+        try expect(!mixed.day.contains { $0.key == "o1" }, "undone key laid on again")
+
+        // The board: c1 (local draft) is mine to untick; s2 (Ana) is not.
+        let board = ShiftTasksBoard(plan: overlaid, punchID: punch, opened: false, closing: false, draftKeys: ["c1"])
+        try expect(board.rows.first { $0.id == "c1" }?.mine == true, "draft tick not mine")
+        try expect(board.rows.first { $0.id == "s2" }?.mine == false, "someone else's tick mine")
+        try expect(board.rows.first { $0.id == "s1" }?.done == nil, "undone key still done")
+        try expect(board.untickedHere(["c1", "s2"]) == ["c1"], "untickedHere \(board.untickedHere(["c1", "s2"]))")
+        try expect(board.doneCount(ticked: [], unticked: ["c1"]) == board.doneCount(ticked: []) - 1, "unticked row counted done")
+        // Signed off: nothing is mine.
+        var signed = overlaid
+        signed.runs[0].submittedAt = t3
+        signed.runs[0].kioskTicked = ["x1"]
+        let signedBoard = ShiftTasksBoard(plan: signed, punchID: punch, opened: false, closing: false, draftKeys: ["c1"])
+        try expect(!signedBoard.rows.contains { $0.mine }, "mine on a signed-off run")
+        // Phone tick (in ticked, not kioskTicked) is not mine.
+        let phone = ShiftTasksBoard(plan: plan, punchID: other, opened: false, closing: false)
+        try expect(phone.rows.first { $0.id == "s2" }?.mine == false, "phone tick mine")
+        return nil
+    }
+
+    static func shiftApplyTick() async throws -> String? {
         let punch = UUID()
-        let draft = ShiftSignoff(punchID: punch, opened: false, closing: false, doneKeys: ["s1"], note: nil,
-                                 signedAt: chicagoDate(2026, 3, 10, 11, 0), isFinal: false)
+        let t1 = chicagoDate(2026, 3, 10, 9, 0), t2 = chicagoDate(2026, 3, 10, 10, 0), saved = chicagoDate(2026, 3, 10, 10, 5)
+        let plan = ShiftPlan(
+            today: "2026-03-10",
+            assigned: [task("s1", nil), task("c1", nil), task("s2", nil)],
+            day: [ShiftTaskDone(key: "s1", name: "Bea C.", at: t1), ShiftTaskDone(key: "s2", name: "Ana R.", at: t1)],
+            runs: [],
+            fetchedAt: t1
+        )
+        let answer = ShiftTickResult(runID: UUID(), submitted: false, ticks: ["c1": t2], kioskTicked: ["c1"])
+        let applied = ShiftTasks.applyTick(plan, punchID: punch, answer: answer, undone: ["s1", "s2"], name: "Bea C.", savedAt: saved)
+        guard let run = applied.run(for: punch) else { throw Failure(why: "run not added") }
+        try expect(run.parts == [] && run.ticked == ["c1"] && run.ticks == ["c1": t2] && run.kioskTicked == ["c1"] && run.submittedAt == nil,
+                   "run \(run)")
+        try expect(!applied.day.contains { $0.key == "s1" } && applied.day.contains { $0.key == "s2" }, "day \(applied.day.map(\.key))")
+        // The run is replaced, not duplicated; submitted stamps the save time.
+        let signed = ShiftTasks.applyTick(applied, punchID: punch,
+                                          answer: ShiftTickResult(runID: UUID(), submitted: true, ticks: ["c1": t2, "s1": t2], kioskTicked: ["c1"]),
+                                          undone: [], name: "Bea C.", savedAt: saved)
+        try expect(signed.runs.count == 1 && signed.runs[0].submittedAt == saved && signed.runs[0].ticked == ["c1", "s1"], "signed \(signed.runs)")
+        // No run on the server: the plan is left alone.
+        try expect(ShiftTasks.applyTick(plan, punchID: punch, answer: ShiftTickResult(runID: nil, submitted: false, ticks: [:], kioskTicked: []),
+                                        undone: ["s1"], name: "Bea C.", savedAt: saved) == plan, "null run_id changed the plan")
+
+        // Reading the answer.
+        guard case .accepted(let read) = ShiftTasks.tickOutcome(Data(tickOK.utf8)) else { throw Failure(why: "ok answer") }
+        try expect(read.runID != nil && !read.submitted && read.kioskTicked == ["s3"] && read.ticks.keys.sorted() == ["s3"], "read \(read)")
+        try expect(ShiftTasks.tickOutcome(Data(#"{"ok":false,"reason":"bad-punch"}"#.utf8)) == .rejected("bad-punch"), "bad-punch")
+        try expect(ShiftTasks.tickOutcome(Data(#"{"ok":false,"reason":"bad-done"}"#.utf8)) == .rejected("bad-done"), "bad-done")
+        try expect(ShiftTasks.tickOutcome(Data(#"{"ok":false,"reason":"forbidden"}"#.utf8)) == .retryLater, "forbidden")
+        try expect(ShiftTasks.tickOutcome(Data("junk".utf8)) == .retryLater, "junk")
+        return nil
+    }
+
+    static func shiftTickAccepted() async throws -> String? {
+        let h = await signedInHarness()
+        defer { h.cleanup() }
+        let q = UUID(), p = UUID()
+        let t0 = chicagoDate(2026, 3, 10, 10, 0), t2 = chicagoDate(2026, 3, 10, 17, 0)
+        h.engine.shiftPlan = ShiftPlan(today: "2026-03-10", assigned: [task("s3", nil)], day: [], runs: [], fetchedAt: t0)
+        let draft = ShiftSignoff(punchID: q, opened: false, closing: false, doneKeys: ["s3"], note: nil,
+                                 signedAt: t0, doneAt: ["s3": t0], isFinal: false, doneByName: "Bea C.", undoneKeys: ["s4"])
+        // Clock-out on punch p with a tick taken back: the final row and
+        // its undo-only row, a millisecond earlier.
+        let final = ShiftSignoff(punchID: p, opened: false, closing: true, doneKeys: ["c1"], note: nil, signedAt: t2)
+        let undoOnly = ShiftSignoff(punchID: p, opened: false, closing: false, doneKeys: [], note: nil,
+                                    signedAt: t2.addingTimeInterval(-0.001), isFinal: false, undoneKeys: ["s1"])
+        for row in [final, undoOnly, draft] { h.context.insert(row) }
+        try h.context.save()
+        h.server.answerRPC(SupabaseRPC.shiftTick, body: tickOK)
+        h.server.answerRPC(SupabaseRPC.shiftTick, body: #"{"ok":true,"run_id":"11111111-2222-4333-8444-555555555556","submitted":false,"ticks":{},"kiosk_ticked":[]}"#)
+        h.server.answerRPC(SupabaseRPC.shiftSignoff, body: signoffOK)
+        await h.engine.pushShiftSignoffs(now: t2)
+
+        let calls = h.server.rpcCalls
+        try expect(calls.map(\.function) == [SupabaseRPC.shiftTick, SupabaseRPC.shiftTick, SupabaseRPC.shiftSignoff], "order \(calls.map(\.function))")
+        try expect((calls[0].params["p_undone"] as? [String]) == ["s4"] && (calls[0].params["p_done"] as? [String]) == ["s3"], "draft call \(calls[0].params)")
+        try expect((calls[1].params["p_undone"] as? [String]) == ["s1"] && (calls[1].params["p_done"] as? [String]) == [], "undo call \(calls[1].params)")
+        try expect(calls[1].params["p_punch_id"] as? String == p.uuidString.lowercased(), "undo punch")
+        try expect(calls[2].params["p_submit"] == nil && calls[2].params["p_punch_id"] as? String == p.uuidString.lowercased(), "final call")
+
+        try expect(!draft.isDeleted && !draft.needsSync && draft.undoneKeys.isEmpty && draft.rejectedReason == nil, "accepted draft")
+        try expect(undoOnly.isDeleted || undoOnly.modelContext == nil, "undo-only row kept after its sign-off")
+        try expect(!final.needsSync, "final not sent")
+        let run = h.engine.shiftPlan?.run(for: q)
+        try expect(run?.kioskTicked == ["s3"] && run?.ticked == ["s3"], "plan not updated \(String(describing: run))")
+        return nil
+    }
+
+    static func shiftTickRejected() async throws -> String? {
+        let h = await signedInHarness()
+        defer { h.cleanup() }
+        let t0 = chicagoDate(2026, 3, 10, 10, 0), t2 = chicagoDate(2026, 3, 10, 17, 0)
+        let draft = ShiftSignoff(punchID: UUID(), opened: false, closing: false, doneKeys: ["s3"], note: nil,
+                                 signedAt: t0, isFinal: false)
         h.context.insert(draft)
         try h.context.save()
-        func signoffPosts() -> Int {
-            h.server.requests.filter { $0.method == "POST" && $0.table == SupabaseRPC.shiftSignoff }.count
+        h.server.answerRPC(SupabaseRPC.shiftTick, body: #"{"ok":false,"reason":"bad-punch"}"#)
+        await h.engine.pushShiftSignoffs(now: t0)
+        try expect(!draft.needsSync && draft.rejectedReason == "bad-punch" && !draft.isDeleted, "bad-punch draft")
+
+        // Retry later on an undo-only row: it and its final row both wait.
+        let p = UUID()
+        let final = ShiftSignoff(punchID: p, opened: false, closing: true, doneKeys: ["c1"], note: nil, signedAt: t2)
+        let undoOnly = ShiftSignoff(punchID: p, opened: false, closing: false, doneKeys: [], note: nil,
+                                    signedAt: t2.addingTimeInterval(-0.001), isFinal: false, undoneKeys: ["s1"])
+        h.context.insert(final)
+        h.context.insert(undoOnly)
+        try h.context.save()
+        h.server.answerRPC(SupabaseRPC.shiftTick, body: #"{"ok":false,"reason":"forbidden"}"#)
+        await h.engine.pushShiftSignoffs(now: t2)
+        try expect(undoOnly.needsSync && !undoOnly.isDeleted && final.needsSync, "retry later")
+        try expect(posts(h, SupabaseRPC.shiftSignoff) == 0, "final sent before its undo")
+
+        // Tick function missing: the undo-only row goes, the final follows
+        // in the same run.
+        h.server.script("POST", SupabaseRPC.shiftTick, status: 404)
+        h.server.answerRPC(SupabaseRPC.shiftSignoff, body: signoffOK)
+        await h.engine.pushShiftSignoffs(now: t2.addingTimeInterval(60))
+        try expect((undoOnly.isDeleted || undoOnly.modelContext == nil) && !final.needsSync, "404 on undo-only")
+        return nil
+    }
+}
+
+// MARK: - (st) Shift Tasks editor in the admin area
+//
+// Pure rules, the live backend's requests against the fake server, and the
+// screen model against the in-memory stand-in. Nothing here reaches the
+// network. "Today" is Monday 2026-12-07 at noon in the studio's time zone.
+
+/// A backend whose every call fails the same way.
+final class ShiftAdminFailingBackend: ShiftTaskAdminBackend {
+    let slug = "studio"
+    let error: ShiftAdminError
+    init(_ error: ShiftAdminError) { self.error = error }
+    func list(from: String, to: String) async throws -> ShiftAssignList { throw error }
+    func library() async throws -> [ShiftLibraryGroup] { throw error }
+    func history(limit: Int, before: Int64?) async throws -> [ShiftHistoryEntry] { throw error }
+    func checkEditor(badge: String) async throws -> ShiftEditorIdentity { throw error }
+    func save(_ assignment: [String: ShiftJSON], badge: String) async throws -> ShiftAssignment? { throw error }
+    func delete(id: String, badge: String) async throws { throw error }
+    func skip(id: String, date: String, skip: Bool, badge: String) async throws -> ShiftAssignment? { throw error }
+    func override(id: String, date: String, assignment: [String: ShiftJSON], badge: String) async throws -> ShiftAssignment? { throw error }
+}
+
+/// A transport that answers only after five seconds, for the time limit.
+nonisolated final class ShiftAdminSlowTransport: SyncTransport, @unchecked Sendable {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await Task.sleep(for: .seconds(5))
+        let url = request.url ?? URL(string: "https://fake.invalid")!
+        return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+    }
+}
+
+extension SyncSelfTest {
+
+    private static let stToday = "2026-12-07"
+    private static var stNow: Date { ShiftAdmin.noon(of: stToday) ?? Date() }
+    private static let stStamp = "2026-12-06T15:12:00.123456+00:00"
+
+    private final class STCounter { var count = 0 }
+
+    /// The model on the demo stand-in, loaded, with its timer stopped.
+    private static func stModel(mode: ShiftTaskAdminDemo.Mode = .basic, cached: ShiftPlan? = nil,
+                                prepare: (ShiftTaskAdminStandIn) -> Void = { _ in })
+        async -> (model: ShiftTaskAdminModel, standIn: ShiftTaskAdminStandIn, kiosk: STCounter) {
+        let now = { stNow }
+        let standIn = ShiftTaskAdminDemo.makeStandIn(mode: mode, now: now)
+        prepare(standIn)
+        let kiosk = STCounter()
+        let model = ShiftTaskAdminModel(backend: standIn, refreshKioskPlan: { kiosk.count += 1 },
+                                        cachedPlan: { cached }, now: now)
+        await model.start()
+        model.stop()
+        return (model, standIn, kiosk)
+    }
+
+    private static func stError(_ body: () async throws -> Void) async -> ShiftAdminError? {
+        do {
+            try await body()
+            return nil
+        } catch {
+            return error as? ShiftAdminError ?? .unexpected(status: -1)
+        }
+    }
+
+    /// Review, answer, Save change, and scan `tag`.
+    private static func stConfirm(_ model: ShiftTaskAdminModel, _ choice: ShiftApplyChoice? = nil,
+                                  tag: String = "0019990101") async throws {
+        try expect(model.confirmation != nil, "no confirmation")
+        if let choice { model.chooseApply(choice) }
+        try expect(model.confirmation?.canSave == true, "cannot save: \(String(describing: model.confirmation?.options.map(\.choice)))")
+        model.saveChange()
+        try expect(model.confirmation?.step == .waitingForScan(problem: nil), "no badge step")
+        await model.badgeScanned(tag)
+    }
+
+    private static func stRow(_ standIn: ShiftTaskAdminStandIn, task: String) throws -> ShiftAssignment {
+        guard let row = standIn.rows.first(where: { $0.taskID == task }) else { throw Failure(why: "no row for \(task)") }
+        return row
+    }
+
+    // MARK: (st1) decoding
+
+    static func stDecode() async throws -> String? {
+        let list = #"""
+        { "ok": true, "today": "2026-12-07", "extra": { "x": 1 },
+          "assignments": [
+            { "id": "AAAAAAAA-0000-4000-8000-000000000001", "task_id": null, "text": "Refill", "shift": "closing",
+              "repeat": "weekly", "on_date": null, "weekdays": [5, 1, 1, 9], "starts_on": "2026-12-01", "ends_on": "nope",
+              "skip_dates": ["2026-12-04", 7, "2026-12-04"], "at_time": "14:30:00", "note": 42,
+              "employee_id": "BBBBBBBB-0000-4000-8000-000000000002", "employee_name": "Ana Rivera",
+              "created_at": "2026-12-01T10:00:00.000001Z", "updated_at": "2026-12-06T15:12:00.123456+00:00",
+              "updated_by_name": "Ada", "new_key": true },
+            { "id": "x2", "repeat": "monthly" },
+            { "repeat": "once" },
+            "junk",
+            { "id": "x3", "task_id": "t1", "repeat": "once", "on_date": "2026-12-07" }
+          ],
+          "days": {
+            "2026-12-07": [
+              { "key": "x3", "task_id": "t1", "text": "Wipe", "when": null, "part": "cleaning", "group_title": "Red room",
+                "time": "08:00", "repeat": "once", "done": { "name": "Ana R.", "at": "2026-12-07T15:12:00Z" } },
+              { "key": "x4", "text": "Open", "part": "opening", "done": "yes" },
+              { "text": "no key" } ],
+            "bad-date": [], "2026-12-08": "not a list" },
+          "coordinators": [ { "id": "BBBBBBBB-0000-4000-8000-000000000002", "name": " Ana Rivera " }, { "name": "no id" } ] }
+        """#
+        guard case .ok(let decoded) = ShiftAdminDecode.list(Data(list.utf8), fallbackToday: "2000-01-01") else {
+            throw Failure(why: "list not read")
+        }
+        try expect(decoded.today == stToday && decoded.assignments.map(\.id) == ["aaaaaaaa-0000-4000-8000-000000000001", "x3"],
+                   "rows \(decoded.assignments.map(\.id))")
+        let a = decoded.assignments[0]
+        try expect(a.weekdays == [1, 5] && a.startsOn == "2026-12-01" && a.endsOn == nil && a.skipDates == ["2026-12-04"],
+                   "schedule \(a)")
+        try expect(a.atTime == "14:30" && a.note == nil && a.shift == "closing" && a.employeeID == "bbbbbbbb-0000-4000-8000-000000000002",
+                   "fields \(a)")
+        try expect(a.updatedAt == "2026-12-06T15:12:00.123456+00:00", "stamp not kept raw: \(a.updatedAt ?? "nil")")
+        let day = decoded.days[stToday] ?? []
+        try expect(day.map(\.key) == ["x3", "x4"], "day \(day.map(\.key))")
+        try expect(day[0].when == nil && day[0].done?.name == "Ana R." && day[0].time == "08:00", "item x3 \(day[0])")
+        try expect(day[1].when == "opening" && day[1].done == nil, "item x4 falls back to its part \(day[1])")
+        try expect(decoded.days["2026-12-08"] == [] && decoded.days["bad-date"] == nil, "days keys")
+        try expect(decoded.coordinators == [ShiftCoordinator(id: "bbbbbbbb-0000-4000-8000-000000000002", name: "Ana Rivera")],
+                   "coordinators \(decoded.coordinators)")
+
+        let library = #"{"ok":true,"groups":[{"id":"g1","title":"Red room","part":"cleaning","tasks":[{"id":"t1","text":"Wipe"},{"id":"t2"}]},{"id":"g2","title":"Empty","part":"shift","tasks":[]},{"title":"No id","part":"closing","tasks":[{"id":"t3","text":"Lock"}]}]}"#
+        guard case .ok(let groups) = ShiftAdminDecode.library(Data(library.utf8)) else { throw Failure(why: "library not read") }
+        try expect(groups.map(\.groupID) == ["g1", ""] && groups[0].tasks.map(\.id) == ["t1"] && groups[1].position == 1,
+                   "library \(groups)")
+
+        guard case .ok(let editor) = ShiftAdminDecode.editor(Data(#"{"ok":true,"id":"E1","name":"Paloma Reyes","x":1}"#.utf8)),
+              editor == ShiftEditorIdentity(id: "e1", name: "Paloma Reyes") else { throw Failure(why: "editor ok") }
+        guard case .refused(.notEditor, _) = ShiftAdminDecode.editor(Data(#"{"ok":false,"reason":"not-editor"}"#.utf8)) else {
+            throw Failure(why: "editor refused")
         }
 
-        // Ship state: the draft is never sent and stays queued.
-        try expect(!SupabaseConfig.midShiftSaveIsLive, "mid-shift save switched on before the server has it")
-        await h.engine.syncNow()
-        try expect(signoffPosts() == 0, "draft sent with the flag off (\(signoffPosts()))")
-        try expect(draft.needsSync && draft.rejectedReason == nil && !draft.isDeleted, "draft changed")
-        await h.engine.pushShiftSignoffs(sendDrafts: false)
-        try expect(signoffPosts() == 0, "draft sent on a direct push")
+        let history = #"{"ok":true,"entries":[{"id":12,"at":"2026-12-07T15:12:00Z","by":"Paloma Reyes","via":"kiosk","action":"skipped","title":"Wipe","dates":["2026-12-07","bad"],"before":{},"after":null},{"id":"11","at":"2026-12-06T15:05:00Z","by":null,"via":"system","action":"added","title":"Lock"},{"at":"no id"}]}"#
+        guard case .ok(let entries) = ShiftAdminDecode.history(Data(history.utf8)) else { throw Failure(why: "history not read") }
+        try expect(entries.map(\.id) == [12, 11] && entries[0].dates == [stToday] && entries[1].by == nil, "history \(entries)")
 
-        // A final row next to it is still sent, and only it.
-        h.server.script("POST", SupabaseRPC.shiftSignoff, status: 404)
-        let final = ShiftSignoff(punchID: punch, opened: false, closing: true, doneKeys: ["s1"], note: nil,
-                                 signedAt: chicagoDate(2026, 3, 10, 18, 0))
-        h.context.insert(final)
-        try h.context.save()
-        await h.engine.pushShiftSignoffs(sendDrafts: false)
-        try expect(signoffPosts() == 1, "final sign-off posts \(signoffPosts())")
+        let reasons = ["forbidden", "badge-required", "not-editor", "no-manual", "bad-range", "bad-assignment", "bad-task",
+                       "bad-employee", "not-found", "changed", "too-many", "something-new"]
+        for raw in reasons {
+            guard case .refused(let reason, _) = ShiftAdminDecode.written(Data(#"{"ok":false,"reason":"\#(raw)"}"#.utf8)) else {
+                throw Failure(why: "\(raw) not a refusal")
+            }
+            try expect(reason.raw == raw && (raw != "something-new" || reason == .unknown(raw)), "reason \(raw) read as \(reason)")
+        }
+        let changed = #"{"ok":false,"reason":"changed","assignment":{"id":"x9","repeat":"daily","text":"Mop","updated_at":"2026-12-07T15:12:00.1+00:00"}}"#
+        guard case .refused(.changed, let latest) = ShiftAdminDecode.written(Data(changed.utf8)),
+              latest?.updatedAt == "2026-12-07T15:12:00.1+00:00" else { throw Failure(why: "changed carries the row") }
+        for junk in ["<html>404</html>", "{}", "[]", #"{"ok":"yes"}"#] {
+            guard case .unreadable = ShiftAdminDecode.deleted(Data(junk.utf8)) else { throw Failure(why: "\(junk) read") }
+        }
+        guard case .ok(nil) = ShiftAdminDecode.written(Data(#"{"ok":true,"assignment":"odd"}"#.utf8)) else {
+            throw Failure(why: "ok with an odd row")
+        }
+        return nil
+    }
 
-        // Flag on: the draft (earlier) goes first.
-        h.server.script("POST", SupabaseRPC.shiftSignoff, status: 404)
-        await h.engine.pushShiftSignoffs(sendDrafts: true)
-        try expect(signoffPosts() == 2, "draft not sent with the flag on (\(signoffPosts()))")
-        try expect(draft.needsSync && !draft.isFinal, "draft after a 404")
+    // MARK: (st2) which rows apply
+
+    static func stAppliesOn() async throws -> String? {
+        let once = ShiftAssignment(id: "o", text: "A", repeats: .once, onDate: stToday)
+        let daily = ShiftAssignment(id: "d", taskID: "t1", repeats: .daily, startsOn: "2026-12-08", endsOn: "2026-12-20",
+                                    skipDates: ["2026-12-10"])
+        let weekly = ShiftAssignment(id: "w", taskID: "t2", repeats: .weekly, weekdays: [1, 5], skipDates: ["2026-12-08"])
+        let checks: [(ShiftAssignment, String, Bool)] = [
+            (once, stToday, true), (once, "2026-12-08", false),
+            (daily, stToday, false), (daily, "2026-12-08", true), (daily, "2026-12-10", false),
+            (daily, "2026-12-20", true), (daily, "2026-12-21", false),
+            (weekly, stToday, true), (weekly, "2026-12-08", false), (weekly, "2026-12-11", true), (weekly, "nope", false),
+        ]
+        for (row, date, want) in checks {
+            try expect(ShiftAdmin.appliesOn(row, date) == want, "\(row.id) on \(date) should be \(want)")
+        }
+        try expect(ShiftAdmin.skippedOn([once, daily, weekly], taskID: "t1", date: "2026-12-10").map(\.id) == ["d"], "skipped daily")
+        try expect(ShiftAdmin.skippedOn([once, daily, weekly], taskID: "t1", date: "2026-12-11").isEmpty, "not skipped")
+        try expect(ShiftAdmin.skippedOn([once, daily, weekly], taskID: "t2", date: "2026-12-08").isEmpty,
+                   "a skip on a day it would not apply")
+        let items = [ShiftDayItem(key: "a", taskID: "t1", text: "A"), ShiftDayItem(key: "b", taskID: "t1", text: "A"),
+                     ShiftDayItem(key: "c", text: "Own")]
+        let ticked = ShiftAdmin.tickedOn(items)
+        try expect(ticked.count == 1 && ticked["t1"]?.map(\.key) == ["a", "b"], "ticked \(ticked)")
+        return nil
+    }
+
+    // MARK: (st3) weeks and days
+
+    static func stWeekHelpers() async throws -> String? {
+        try expect(ShiftAdmin.isoWeekday(stToday) == 1 && ShiftAdmin.isoWeekday("2026-12-13") == 7, "weekday")
+        let week = ShiftAdmin.weekOf("2026-12-10")
+        try expect(week.first == stToday && week.last == "2026-12-13" && week.count == 7, "week \(week)")
+        try expect(ShiftAdmin.weekLabel(week) == "Dec 7 to 13", "label \(ShiftAdmin.weekLabel(week))")
+        let monthEnd = ShiftAdmin.weekOf("2026-12-01")
+        try expect(monthEnd.first == "2026-11-30" && ShiftAdmin.weekLabel(monthEnd) == "Nov 30 to Dec 6", "month end \(monthEnd)")
+        let yearEnd = ShiftAdmin.weekOf("2026-12-31")
+        try expect(yearEnd.first == "2026-12-28" && yearEnd.last == "2027-01-03", "year end \(yearEnd)")
+        try expect(ShiftAdmin.weekLabel(yearEnd) == "Dec 28, 2026 to Jan 3, 2027", "year label \(ShiftAdmin.weekLabel(yearEnd))")
+        let moves: [(String, Int, String)] = [
+            ("2026-02-28", 1, "2026-03-01"), ("2028-02-28", 1, "2028-02-29"), ("2026-03-07", 1, "2026-03-08"),
+            ("2026-03-08", 1, "2026-03-09"), ("2026-11-01", 1, "2026-11-02"), ("2026-12-31", 1, "2027-01-01"),
+            (stToday, -7, "2026-11-30"),
+        ]
+        for (from, days, want) in moves {
+            try expect(ShiftAdmin.addDays(from, days) == want, "\(from) + \(days) = \(ShiftAdmin.addDays(from, days))")
+        }
+        try expect(ShiftAdmin.cleanDate("2026-02-30") == nil && ShiftAdmin.cleanDate("2026-2-3") == nil
+                   && ShiftAdmin.cleanDate("2028-02-29") == "2028-02-29", "clean dates")
+        try expect(ShiftAdmin.longDay(stToday, today: stToday) == "Monday, Dec 7"
+                   && ShiftAdmin.longDay(stToday, today: "2027-01-02") == "Monday, Dec 7, 2026", "long day")
+        try expect(ShiftAdmin.shortDay(stToday, today: stToday) == "Mon, Dec 7", "short day")
+        let cell = ShiftAdmin.dayCell("2026-12-08", today: stToday)
+        try expect(cell.label == "Tue" && cell.number == "8" && !cell.isToday
+                   && ShiftAdmin.dayCell(stToday, today: stToday).label == "Today", "cells")
+        try expect(ShiftAdmin.today(now: stNow) == stToday, "today")
+        return nil
+    }
+
+    // MARK: (st4) wording
+
+    static func stWording() async throws -> String? {
+        let repeats: [(ShiftRepeat, [Int], String?, String?, String)] = [
+            (.once, [], nil, nil, "This day only"),
+            (.daily, [], nil, nil, "Every day"),
+            (.weekly, [1, 2, 3, 4, 5], nil, nil, "Every weekday"),
+            (.weekly, [5, 1], nil, nil, "Every Monday and Friday"),
+            (.weekly, [1, 3, 5], nil, nil, "Every Monday, Wednesday and Friday"),
+            (.weekly, [1, 2, 3, 4, 5, 6, 7], nil, nil, "Every day"),
+            (.daily, [], "2026-12-08", "2026-12-20", "Every day from Dec 8 until Dec 20"),
+        ]
+        for (kind, days, from, until, want) in repeats {
+            let got = ShiftAdmin.describeRepeat(kind, weekdays: days, startsOn: from, endsOn: until)
+            try expect(got == want, "repeat \(got) != \(want)")
+        }
+        let person = "bbbbbbbb-0000-4000-8000-000000000002"
+        let row = ShiftAssignment(id: "w", taskID: "t1", repeats: .weekly, weekdays: [1, 5], note: "Use the blue cloths",
+                                  employeeID: person, employeeName: "Ana Rivera")
+        let item = ShiftDayItem(key: "w", taskID: "t1", text: "Open", time: "08:00", when: "opening", repeats: .weekly, employeeID: person)
+        let facts = ShiftAdmin.factsLine(item: item, row: row, date: stToday, today: stToday)
+        try expect(facts == "8:00 AM · Opening shift · For Ana Rivera · Every Monday and Friday · Use the blue cloths · Not done yet",
+                   "facts \(facts)")
+        let done = ShiftDone(name: "Ana R.", at: "2026-12-07T15:12:00Z")
+        try expect(ShiftAdmin.doneLine(done, date: stToday) == "Done, Ana R. 9:12 AM", "done \(ShiftAdmin.doneLine(done, date: stToday))")
+        try expect(ShiftAdmin.doneLine(done, date: "2026-12-08") == "Done, Ana R. Mon 9:12 AM", "done another day")
+        let items = [item, ShiftDayItem(key: "x", text: "B", done: done)]
+        try expect(ShiftAdmin.progressLine(items, date: stToday, today: stToday) == "1 of 2 done so far today"
+                   && ShiftAdmin.progressLine(items, date: stToday, today: "2026-12-08") == "1 of 2 were done"
+                   && ShiftAdmin.progressLine(items, date: "2026-12-08", today: stToday) == "", "progress")
+        try expect(ShiftAdmin.countLine(0) == "Nothing assigned yet" && ShiftAdmin.countLine(1) == "1 task assigned"
+                   && ShiftAdmin.countLine(4) == "4 tasks assigned", "counts")
+        try expect(ShiftAdmin.dayHeading(stToday, today: stToday) == "Assigned for Monday, Dec 7", "heading")
+
+        func entry(_ by: String?, _ via: String, _ action: String, dates: [String] = [], at: String = "2026-12-07T15:12:00Z") -> ShiftHistoryEntry {
+            ShiftHistoryEntry(id: 1, at: at, by: by, via: via, action: action, title: "Wipe the mirror", dates: dates)
+        }
+        let lines = [
+            ShiftAdmin.historySentence(entry("Paloma Reyes", "kiosk", "added"), today: stToday),
+            ShiftAdmin.historySentence(entry("chair@example.com", "web", "changed"), today: stToday),
+            ShiftAdmin.historySentence(entry(nil, "system", "removed"), today: stToday),
+            ShiftAdmin.historySentence(entry("Iris Montoya", "kiosk", "skipped", dates: [stToday]), today: stToday),
+            ShiftAdmin.historySentence(entry("Iris Montoya", "kiosk", "unskipped", dates: [stToday]), today: stToday),
+        ]
+        try expect(lines == [
+            "Paloma Reyes added Wipe the mirror",
+            "An admin account changed Wipe the mirror",
+            "An automatic update removed Wipe the mirror",
+            "Iris Montoya took Wipe the mirror off Monday, Dec 7",
+            "Iris Montoya put Wipe the mirror back on Monday, Dec 7",
+        ], "history \(lines)")
+        let row1 = ShiftAdmin.historyRow(entry("Paloma Reyes", "kiosk", "added"), today: stToday)
+        let row2 = ShiftAdmin.historyRow(entry("x@y.z", "web", "added", at: "2026-12-06T15:05:00Z"), today: stToday)
+        try expect(row1.when == "Today 9:12 AM" && row1.place == "on the time clock iPad", "history when \(row1)")
+        try expect(row2.when == "Dec 6, 9:05 AM" && row2.place == "in the admin portal", "history when \(row2)")
+        let at = SupabaseDate.parse("2026-12-07T20:41:00Z") ?? Date()
+        try expect(ShiftAdmin.updatedLine(at) == "Updated 2:41 PM", "updated \(ShiftAdmin.updatedLine(at))")
+        try expect(ShiftAdmin.offlineLine(asOf: at) == "No connection. This is the list as of 2:41 PM. Changes need the internet.",
+                   "offline line")
+        try expect(ShiftAdmin.partialLine(saved: 3, total: 6, assigning: true, badgeRemoved: false)
+                   == "3 of 6 tasks were assigned. The list shows what was saved.", "partial")
+        try expect(ShiftAdmin.partialLine(saved: 3, total: 6, assigning: true, badgeRemoved: true)
+                   == "3 of 6 tasks were assigned before this badge was taken off the list. The list shows what was saved.",
+                   "partial badge")
+        let copy = [ShiftAdmin.introLine, ShiftAdmin.warningLine, ShiftAdmin.notEditorLine, ShiftAdmin.droppedLine,
+                    ShiftAdmin.changedEditorLine, ShiftAdmin.changedOneTapLine, ShiftAdmin.cachedPlanLine,
+                    ShiftAdmin.notSwitchedOnLine, ShiftAdmin.emptyRepeatingLine, ShiftAdmin.savedLine("A B")]
+            + ShiftAdmin.partHints.values + lines
+        try expect(!copy.contains { $0.contains("\u{2014}") }, "an em dash in the copy")
+        return nil
+    }
+
+    // MARK: (st5) the form
+
+    static func stForm() async throws -> String? {
+        var form = ShiftAdmin.newForm(date: stToday)
+        try expect(ShiftAdmin.formProblems(form).text == "Write the task.", "empty text")
+        form.text = String(repeating: "x", count: 214)
+        form.note = String(repeating: "n", count: 91)
+        var problems = ShiftAdmin.formProblems(form)
+        try expect(problems.text == "Keep the task under 200 characters. It has 214."
+                   && problems.note == "Keep the note to 80 characters. It has 91.", "lengths \(problems)")
+        form = ShiftAdmin.switchRepeat(ShiftAdmin.newForm(date: stToday, taskID: "t1"), to: .weekly, date: stToday)
+        try expect(form.weekdays == [1] && ShiftAdmin.formProblems(form).isEmpty, "weekly starts on D's weekday \(form)")
+        form = ShiftAdmin.toggleWeekday(form, day: 5, on: true)
+        try expect(form.weekdays == [1, 5], "toggle on")
+        form = ShiftAdmin.toggleWeekday(ShiftAdmin.toggleWeekday(form, day: 1, on: false), day: 5, on: false)
+        try expect(ShiftAdmin.formProblems(form).weekdays == "Tick at least one day of the week.", "no weekday")
+        form = ShiftAdmin.switchRepeat(form, to: .daily, date: stToday)
+        form.startsOn = "2026-12-10"
+        form.endsOn = "2026-12-08"
+        problems = ShiftAdmin.formProblems(form)
+        try expect(problems.endsOn == "Until must be on or after From." && problems.text == nil, "bounds \(problems)")
+
+        var own = ShiftAdmin.newForm(date: stToday)
+        own.text = "  Refill the water station "
+        own.atTime = "14:30"
+        own.note = "   "
+        let once = ShiftAdmin.formToAssignment(own)
+        try expect(once.text == "Refill the water station" && once.onDate == stToday && once.weekdays == nil
+                   && once.startsOn == nil && once.note == nil && once.atTime == "14:30", "once \(once)")
+        own = ShiftAdmin.switchRepeat(own, to: .weekly, date: stToday)
+        own.startsOn = "2026-12-08"
+        let weekly = ShiftAdmin.formToAssignment(own)
+        try expect(weekly.repeats == .weekly && weekly.weekdays == [1] && weekly.onDate == nil && weekly.startsOn == "2026-12-08",
+                   "weekly \(weekly)")
+        own = ShiftAdmin.switchRepeat(own, to: .daily, date: stToday)
+        own.employeeID = "bbbbbbbb-0000-4000-8000-000000000002"
+        let daily = ShiftAdmin.formToAssignment(own)
+        try expect(daily.repeats == .daily && daily.weekdays == nil && daily.startsOn == "2026-12-08"
+                   && daily.employeeID == "bbbbbbbb-0000-4000-8000-000000000002", "daily \(daily)")
+        let back = ShiftAdmin.switchRepeat(own, to: .once, date: "2026-12-09")
+        try expect(ShiftAdmin.formToAssignment(back).onDate == "2026-12-09" && ShiftAdmin.formToAssignment(back).startsOn == nil,
+                   "back to once")
+
+        let created = once.savePayload(ifUpdatedAt: nil)
+        try expect(Set(created.keys).isSubset(of: ShiftAssignmentDraft.saveKeys) && created["id"] == nil
+                   && created["if_updated_at"] == nil && created["repeat"] == .string("once"), "create payload \(created)")
+        let row = ShiftAssignment(id: "r1", taskID: "t1", repeats: .weekly, weekdays: [1, 5], skipDates: [stToday],
+                                  atTime: "08:00", employeeName: "Ana", createdAt: "x", updatedAt: stStamp)
+        let rowForm = ShiftAdmin.formFrom(row)
+        try expect(rowForm.id == "r1" && rowForm.text == "" && rowForm.weekdays == [1, 5] && rowForm.skipDates == [stToday],
+                   "formFrom \(rowForm)")
+        let edit = ShiftAdmin.formToAssignment(rowForm).savePayload(ifUpdatedAt: row.updatedAt)
+        try expect(Set(edit.keys).isSubset(of: ShiftAssignmentDraft.saveKeys) && edit["id"] == .string("r1")
+                   && edit["if_updated_at"] == .string(stStamp) && edit["skip_dates"] == .array([.string(stToday)])
+                   && edit["text"] == .null, "edit payload \(edit)")
+        let over = ShiftAdmin.formToAssignment(rowForm).overridePayload(ifUpdatedAt: stStamp)
+        try expect(Set(over.keys) == ShiftAssignmentDraft.overrideKeys, "override keys \(over.keys.sorted())")
+        return nil
+    }
+
+    // MARK: (st6) the planner, row by row
+
+    private static func stContext(date: String? = "2026-12-07", items: [ShiftDayItem] = [], rows: [ShiftAssignment] = [])
+        -> ShiftPlanContext {
+        ShiftPlanContext(date: date, today: stToday, items: items, assignments: rows,
+                         library: ShiftLibraryIndex(ShiftTaskAdminDemo.library), coordinators: ShiftTaskAdminDemo.coordinators)
+    }
+
+    private static func stPayload(_ call: ShiftBackendCall?) -> [String: ShiftJSON] {
+        switch call {
+        case .save(let payload)?, .override(_, _, let payload)?: return payload
+        default: return [:]
+        }
+    }
+
+    static func stPlannerTable() async throws -> String? {
+        // Adds a task.
+        var draft = ShiftAdmin.formToAssignment({ var f = ShiftAdmin.newForm(date: stToday); f.text = "Refill"; f.atTime = "14:30"; return f }())
+        var plan = ShiftAdmin.plan(.add(draft), context: stContext())
+        try expect(plan.summary == ["Add Refill at 2:30 PM"], "add summary \(plan.summary)")
+        try expect(plan.options.map(\.label) == ["Just Monday, Dec 7", "Every Monday", "Every day"], "add options \(plan.options)")
+        try expect(plan.calls(for: nil).isEmpty, "a call without an answer")
+        var p = stPayload(plan.calls(for: .justThisDay).first)
+        try expect(p["repeat"] == .string("once") && p["on_date"] == .string(stToday) && p["id"] == nil, "just \(p)")
+        p = stPayload(plan.calls(for: .everyWeekday).first)
+        try expect(p["repeat"] == .string("weekly") && p["weekdays"] == .array([.int(1)]) && p["starts_on"] == .null
+                   && p["on_date"] == .null, "every Monday \(p)")
+        p = stPayload(plan.calls(for: .everyDay).first)
+        try expect(p["repeat"] == .string("daily") && p["starts_on"] == .null && p["weekdays"] == .null, "every day \(p)")
+        plan = ShiftAdmin.plan(.add(draft), context: stContext(date: "2026-12-09"))
+        p = stPayload(plan.calls(for: .everyDay).first)
+        try expect(p["starts_on"] == .string("2026-12-09"), "a later D starts there \(p)")
+        try expect(plan.isAssigning(.everyDay), "adds are assigning")
+        draft.repeats = .weekly
+        draft.weekdays = [1, 5]
+        draft.onDate = nil
+        plan = ShiftAdmin.plan(.add(draft), context: stContext())
+        try expect(!plan.asksQuestion && plan.sentence == "Repeats every Monday and Friday." && plan.calls(for: nil).count == 1,
+                   "set to weekly: no question \(plan)")
+
+        // Changes a one-day task.
+        let once = ShiftAssignment(id: "o1", text: "Refill", repeats: .once, onDate: stToday, updatedAt: stStamp)
+        var edited = ShiftAdmin.draftFrom(once)
+        edited.note = "Before noon"
+        plan = ShiftAdmin.plan(.edit(original: once, draft: edited), context: stContext(rows: [once]))
+        try expect(plan.options.count == 3 && plan.summary.first == "Change Refill" && plan.summary.contains("Note: added"),
+                   "edit once \(plan.summary)")
+        p = stPayload(plan.calls(for: .justThisDay).first)
+        try expect(p["id"] == .string("o1") && p["if_updated_at"] == .string(stStamp) && p["repeat"] == .string("once"), "edit just \(p)")
+        p = stPayload(plan.calls(for: .everyDay).first)
+        try expect(p["id"] == .string("o1") && p["if_updated_at"] == .string(stStamp) && p["repeat"] == .string("daily"), "edit every \(p)")
+
+        // Changes time, shift, person, note or words of a repeating task.
+        let weekly = ShiftAssignment(id: "w1", taskID: "demo-desk-2", repeats: .weekly, weekdays: [1, 5], updatedAt: stStamp)
+        var weeklyDraft = ShiftAdmin.draftFrom(weekly)
+        weeklyDraft.atTime = "09:30"
+        let doneItem = ShiftDayItem(key: "w1", taskID: "demo-desk-2", text: "Answer", done: ShiftDone(name: "Ana R.", at: "2026-12-07T15:12:00Z"))
+        plan = ShiftAdmin.plan(.edit(original: weekly, draft: weeklyDraft), context: stContext(items: [doneItem], rows: [weekly]))
+        try expect(plan.options.map(\.label) == ["Just Monday, Dec 7", "Every day it repeats (every Monday and Friday)"],
+                   "repeating options \(plan.options)")
+        guard case .override(let id, let date, let payload)? = plan.calls(for: .justThisDay).first else {
+            throw Failure(why: "just this day is not an override")
+        }
+        try expect(id == "w1" && date == stToday && Set(payload.keys) == ShiftAssignmentDraft.overrideKeys
+                   && payload["if_updated_at"] == .string(stStamp) && payload["at_time"] == .string("09:30"), "override \(payload)")
+        p = stPayload(plan.calls(for: .everyDayItRepeats).first)
+        try expect(p["id"] == .string("w1") && p["if_updated_at"] == .string(stStamp), "every day it repeats \(p)")
+        try expect(plan.note(for: .justThisDay) == ShiftAdmin.alreadyTickedLine && plan.note(for: .everyDayItRepeats) == nil,
+                   "already ticked")
+        var scheduleDraft = weeklyDraft
+        scheduleDraft.weekdays = [1]
+        plan = ShiftAdmin.plan(.edit(original: weekly, draft: scheduleDraft), context: stContext(rows: [weekly]))
+        try expect(!plan.asksQuestion && plan.sentence == "Repeats every Monday." && plan.calls(for: nil).count == 1,
+                   "a schedule change asks nothing \(plan)")
+        plan = ShiftAdmin.plan(.edit(original: weekly, draft: weeklyDraft), context: stContext(date: nil, rows: [weekly]))
+        try expect(!plan.asksQuestion && plan.sentence == ShiftAdmin.everyDaySentence, "Repeating tab \(plan)")
+
+        // Removes.
+        plan = ShiftAdmin.plan(.remove(once), context: stContext(rows: [once]))
+        try expect(!plan.asksQuestion && plan.calls(for: nil) == [.delete(id: "o1")]
+                   && plan.sentence == "This applies to Monday, Dec 7 only." && plan.deleteStamps["o1"] == stStamp, "remove once \(plan)")
+        plan = ShiftAdmin.plan(.remove(weekly), context: stContext(rows: [weekly]))
+        try expect(plan.calls(for: .justThisDay) == [.skip(id: "w1", date: stToday, skip: true)]
+                   && plan.calls(for: .everyDayItRepeats) == [.delete(id: "w1")], "remove repeating \(plan)")
+        plan = ShiftAdmin.plan(.remove(weekly), context: stContext(date: nil, rows: [weekly]))
+        try expect(!plan.asksQuestion && plan.calls(for: nil) == [.delete(id: "w1")], "remove from the Repeating tab")
+
+        // Brings a skipped task back; removes it every day.
+        plan = ShiftAdmin.plan(.bringBack([weekly], date: stToday), context: stContext())
+        try expect(!plan.asksQuestion && plan.calls(for: nil) == [.skip(id: "w1", date: stToday, skip: false)]
+                   && plan.sentence == "This brings it back for Monday, Dec 7 only.", "bring back \(plan)")
+        plan = ShiftAdmin.plan(.removeEveryDay([weekly]), context: stContext())
+        try expect(!plan.asksQuestion && plan.calls(for: nil) == [.delete(id: "w1")] && plan.sentence == ShiftAdmin.everyDaySentence,
+                   "remove every day")
+        return nil
+    }
+
+    // MARK: (st7) All and None on a mixed group
+
+    static func stPlannerTicks() async throws -> String? {
+        let oneDay = ShiftAssignment(id: "a", taskID: "demo-red-1", repeats: .once, onDate: stToday, updatedAt: "s1")
+        let repeating = ShiftAssignment(id: "b", taskID: "demo-red-2", repeats: .daily, updatedAt: "s2")
+        let items = [ShiftDayItem(key: "a", taskID: "demo-red-1", text: "Wipe the mirror"),
+                     ShiftDayItem(key: "b", taskID: "demo-red-2", text: "Wipe down mats and props")]
+        let context = stContext(items: items, rows: [oneDay, repeating])
+
+        var plan = ShiftAdmin.plan(.ticks(adds: ["demo-red-3"], removes: []), context: context)
+        try expect(plan.options.map(\.choice) == [.justThisDay, .everyDay] && plan.summary == ["Add Sweep the floor"], "All \(plan.summary)")
+        try expect(stPayload(plan.calls(for: .justThisDay).first)["repeat"] == .string("once")
+                   && stPayload(plan.calls(for: .everyDay).first)["repeat"] == .string("daily"), "All calls")
+
+        plan = ShiftAdmin.plan(.ticks(adds: [], removes: ["demo-red-1", "demo-red-2"]), context: context)
+        try expect(plan.calls(for: .justThisDay) == [.delete(id: "a"), .skip(id: "b", date: stToday, skip: true)],
+                   "None just \(plan.calls(for: .justThisDay))")
+        try expect(plan.calls(for: .everyDay) == [.delete(id: "a"), .delete(id: "b")], "None every day")
+        try expect(plan.deleteStamps == ["a": "s1", "b": "s2"] && plan.summary.first == "Remove 2 tasks", "None \(plan)")
+
+        plan = ShiftAdmin.plan(.ticks(adds: ["demo-red-3", "demo-open-2"], removes: ["demo-red-1"]), context: context)
+        try expect(plan.summary == ["Add 2 tasks, remove 1", "Add Sweep the floor", "Add Start the check-in iPad and the speakers",
+                                    "Remove Wipe the mirror"], "mixed \(plan.summary)")
+        try expect(plan.calls(for: .justThisDay).count == 3 && !plan.isAssigning(.justThisDay), "mixed calls")
+
+        plan = ShiftAdmin.plan(.ticks(adds: ["demo-red-1", "demo-red-2", "demo-red-3"], removes: []), context: stContext())
+        try expect(plan.summary.first == "Assign 3 tasks from Red room" && plan.isAssigning(.justThisDay), "group headline \(plan.summary)")
+        return nil
+    }
+
+    // MARK: (st8) the live backend's requests
+
+    static func stLiveRequests() async throws -> String? {
+        let h = await signedInHarness()
+        defer { h.cleanup() }
+        let backend = ShiftTaskAdminLiveBackend(api: h.engine.api, isConfigured: { true })
+        let row = #"{"id":"aaaaaaaa-0000-4000-8000-000000000001","repeat":"once","text":"Refill","on_date":"2026-12-07","updated_at":"2026-12-07T15:12:00.000002+00:00"}"#
+        h.server.answerRPC(ShiftAdminRPC.list, body: #"{"ok":true,"today":"2026-12-07","assignments":[],"days":{},"coordinators":[]}"#)
+        h.server.answerRPC(ShiftAdminRPC.library, body: #"{"ok":true,"groups":[]}"#)
+        h.server.answerRPC(ShiftAdminRPC.history, body: #"{"ok":true,"entries":[]}"#)
+        h.server.answerRPC(ShiftAdminRPC.editorCheck, body: #"{"ok":true,"id":"e1","name":"Paloma Reyes"}"#)
+        h.server.answerRPC(ShiftAdminRPC.save, body: #"{"ok":true,"assignment":\#(row)}"#)
+        h.server.answerRPC(ShiftAdminRPC.delete, body: #"{"ok":true}"#)
+        h.server.answerRPC(ShiftAdminRPC.skip, body: #"{"ok":true,"assignment":\#(row)}"#)
+        h.server.answerRPC(ShiftAdminRPC.override, body: #"{"ok":true,"assignment":\#(row),"original":\#(row)}"#)
+
+        let scan = " 0019990101\n"
+        let tag = "0019990101"
+        let edit = ShiftAssignmentDraft(id: "aaaaaaaa-0000-4000-8000-000000000001", text: "Refill", repeats: .once, onDate: stToday)
+            .savePayload(ifUpdatedAt: stStamp)
+        let override = ShiftAssignmentDraft(text: "Refill", atTime: "09:30").overridePayload(ifUpdatedAt: stStamp)
+        _ = try await backend.list(from: stToday, to: "2026-12-13")
+        _ = try await backend.library()
+        _ = try await backend.history(limit: 50, before: 7)
+        let editor = try await backend.checkEditor(badge: scan)
+        let saved = try await backend.save(edit, badge: scan)
+        try await backend.delete(id: "aaaaaaaa-0000-4000-8000-000000000001", badge: scan)
+        _ = try await backend.skip(id: "aaaaaaaa-0000-4000-8000-000000000001", date: stToday, skip: true, badge: scan)
+        _ = try await backend.override(id: "aaaaaaaa-0000-4000-8000-000000000001", date: stToday, assignment: override, badge: scan)
+        try expect(editor.name == "Paloma Reyes" && saved?.updatedAt == "2026-12-07T15:12:00.000002+00:00", "answers")
+
+        let calls = h.server.rpcCalls
+        let names = [ShiftAdminRPC.list, ShiftAdminRPC.library, ShiftAdminRPC.history, ShiftAdminRPC.editorCheck,
+                     ShiftAdminRPC.save, ShiftAdminRPC.delete, ShiftAdminRPC.skip, ShiftAdminRPC.override]
+        try expect(calls.map(\.function) == names, "functions \(calls.map(\.function))")
+        let keys: [Set<String>] = [
+            ["p_slug", "p_from", "p_to"], ["p_slug"], ["p_slug", "p_limit", "p_before"], ["p_slug", "p_badge"],
+            ["p_slug", "p_assignment", "p_badge"], ["p_slug", "p_id", "p_badge"],
+            ["p_slug", "p_id", "p_date", "p_skip", "p_badge"], ["p_slug", "p_id", "p_date", "p_assignment", "p_badge"],
+        ]
+        for (call, want) in zip(calls, keys) {
+            try expect(Set(call.params.keys) == want, "\(call.function) keys \(call.params.keys.sorted())")
+            try expect(call.params["p_slug"] as? String == "studio", "\(call.function) slug")
+        }
+        for call in calls[3...] {
+            try expect(call.params["p_badge"] as? String == tag, "\(call.function) badge not the normalized scan")
+        }
+        try expect(calls[0].params["p_from"] as? String == stToday && calls[0].params["p_to"] as? String == "2026-12-13", "range")
+        try expect(calls[2].params["p_before"] as? Int == 7 && calls[2].params["p_limit"] as? Int == 50, "paging")
+        let sentEdit = calls[4].params["p_assignment"] as? [String: Any] ?? [:]
+        try expect(Set(sentEdit.keys) == Set(edit.keys) && Set(sentEdit.keys).isSubset(of: ShiftAssignmentDraft.saveKeys),
+                   "save keys \(sentEdit.keys.sorted())")
+        try expect(sentEdit["if_updated_at"] as? String == stStamp && sentEdit["shift"] is NSNull, "save values \(sentEdit)")
+        let sentOverride = calls[7].params["p_assignment"] as? [String: Any] ?? [:]
+        try expect(Set(sentOverride.keys) == ShiftAssignmentDraft.overrideKeys && sentOverride["at_time"] as? String == "09:30",
+                   "override keys \(sentOverride.keys.sorted())")
+        try expect(calls[6].params["p_skip"] as? Bool == true && calls[6].params["p_date"] as? String == stToday, "skip values")
+
+        // No write, and no badge check, goes out without a badge.
+        let before = h.server.requests.count
+        for blank in ["", "  \n", ":::"] {
+            let errors = [
+                await stError { _ = try await backend.save(edit, badge: blank) },
+                await stError { try await backend.delete(id: "x", badge: blank) },
+                await stError { _ = try await backend.skip(id: "x", date: stToday, skip: true, badge: blank) },
+                await stError { _ = try await backend.override(id: "x", date: stToday, assignment: override, badge: blank) },
+                await stError { _ = try await backend.checkEditor(badge: blank) },
+            ]
+            try expect(errors.allSatisfy { $0 == .missingBadge }, "blank badge \(errors)")
+        }
+        try expect(h.server.requests.count == before, "a request went out without a badge")
+        return nil
+    }
+
+    // MARK: (st9) the live backend's failures
+
+    static func stLiveFailures() async throws -> String? {
+        let h = await signedInHarness()
+        defer { h.cleanup() }
+        let backend = ShiftTaskAdminLiveBackend(api: h.engine.api, isConfigured: { true })
+        h.server.answerRPC(ShiftAdminRPC.editorCheck, status: 404,
+                           body: #"{"code":"PGRST202","message":"Could not find the function public.studio_ops_editor_check"}"#)
+        var error = await stError { _ = try await backend.checkEditor(badge: "1") }
+        try expect(error == .notSwitchedOn, "PGRST202 \(String(describing: error))")
+        h.server.answerRPC(ShiftAdminRPC.list, status: 404, body: #"{"message":"Not found"}"#)
+        error = await stError { _ = try await backend.list(from: stToday, to: stToday) }
+        try expect(error == .unexpected(status: 404), "a plain 404 is not 'not switched on' \(String(describing: error))")
+
+        h.server.answerRPC(ShiftAdminRPC.save, body: #"{"ok":false,"reason":"changed","assignment":{"id":"x1","repeat":"daily","text":"Mop","updated_at":"2026-12-07T15:12:00.000004+00:00"}}"#)
+        error = await stError { _ = try await backend.save(["text": .string("Mop")], badge: "1") }
+        guard case .refused(.changed, let latest)? = error, latest?.updatedAt == "2026-12-07T15:12:00.000004+00:00" else {
+            throw Failure(why: "changed \(String(describing: error))")
+        }
+        h.server.answerRPC(ShiftAdminRPC.delete, body: #"{"ok":false,"reason":"not-editor"}"#)
+        error = await stError { try await backend.delete(id: "x1", badge: "1") }
+        try expect(error == .refused(.notEditor, latest: nil), "not-editor \(String(describing: error))")
+
+        h.server.script("POST", ShiftAdminRPC.skip, status: 503)
+        error = await stError { _ = try await backend.skip(id: "x1", date: stToday, skip: true, badge: "1") }
+        try expect(error == .cannotTellIfSaved, "5xx on a write \(String(describing: error))")
+
+        h.server.offline = true
+        error = await stError { _ = try await backend.list(from: stToday, to: stToday) }
+        try expect(error == .noConnection, "offline read \(String(describing: error))")
+        error = await stError { _ = try await backend.save(["text": .string("Mop")], badge: "1") }
+        try expect(error == .cannotTellIfSaved, "offline write \(String(describing: error))")
+        h.server.offline = false
+
+        let before = h.server.requests.count
+        let off = ShiftTaskAdminLiveBackend(api: h.engine.api, isConfigured: { false })
+        error = await stError { _ = try await off.library() }
+        try expect(error == .notConfigured, "not configured \(String(describing: error))")
+        let offline = ShiftTaskAdminLiveBackend(api: h.engine.api, isConfigured: { true }, isOnline: { false })
+        error = await stError { _ = try await offline.save(["text": .string("Mop")], badge: "1") }
+        try expect(error == .noConnection && h.server.requests.count == before, "known offline sends nothing")
+
+        // The 12 second limit (shortened here): a read is "no connection",
+        // a write cannot tell whether it saved.
+        let suite = "lsp.selftest.st-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let slowAPI = SupabaseAPI(transport: ShiftAdminSlowTransport(), credentials: CredentialStore(keychain: nil, defaultsSuite: suite),
+                                  sleeper: { _ in })
+        let slow = ShiftTaskAdminLiveBackend(api: slowAPI, timeout: 0.2, isConfigured: { true })
+        let started = Date()
+        error = await stError { _ = try await slow.list(from: stToday, to: stToday) }
+        try expect(error == .noConnection, "slow read \(String(describing: error))")
+        error = await stError { try await slow.delete(id: "x1", badge: "1") }
+        try expect(error == .cannotTellIfSaved, "slow write \(String(describing: error))")
+        try expect(Date().timeIntervalSince(started) < 3, "the limit did not cut the calls short")
+        try expect(ShiftTaskAdminLiveBackend(api: slowAPI, isConfigured: { true }).timeout == 12, "default limit")
+        return nil
+    }
+
+    // MARK: (st10) the stand-in follows the server's rules
+
+    static func stStandInRules() async throws -> String? {
+        let standIn = ShiftTaskAdminStandIn(now: { stNow })
+        let tag = ShiftTaskAdminDemo.editorTag
+        func refused(_ payload: [String: ShiftJSON]) async -> ShiftAdminReason? {
+            await stError { _ = try await standIn.save(payload, badge: tag) }?.reason
+        }
+        let good: [String: ShiftJSON] = ["text": .string("Mop"), "repeat": .string("once"), "on_date": .string(stToday)]
+        var bad = good
+        bad["colour"] = .string("red")
+        try expect(await refused(bad) == .badAssignment, "unknown key")
+        bad = good
+        bad["task_id"] = .string("demo-red-1")
+        try expect(await refused(bad) == .badAssignment, "both task and text")
+        try expect(await refused(["task_id": .string("nope"), "repeat": .string("once"), "on_date": .string(stToday)]) == .badTask, "bad task")
+        bad = good
+        bad["employee_id"] = .string("6c1d0000-0000-4000-8000-0000000000ff")
+        try expect(await refused(bad) == .badEmployee, "bad employee")
+        try expect(await refused(["text": .string("Mop"), "repeat": .string("once")]) == .badAssignment, "once without a day")
+        try expect(await refused(["text": .string("Mop"), "repeat": .string("weekly"), "weekdays": .array([])]) == .badAssignment,
+                   "weekly without days")
+        let badge = await stError { _ = try await standIn.save(good, badge: ShiftTaskAdminDemo.otherTag) }
+        try expect(badge == .refused(.notEditor, latest: nil) && standIn.rows.isEmpty, "not-editor wrote \(String(describing: badge))")
+
+        guard let row = try await standIn.save(good, badge: tag) else { throw Failure(why: "no row") }
+        let stamp = row.updatedAt ?? ""
+        var edit = ShiftAdmin.draftFrom(row).savePayload(ifUpdatedAt: stamp)
+        edit["note"] = .string("First")
+        guard let next = try await standIn.save(edit, badge: tag) else { throw Failure(why: "no edit") }
+        try expect((next.updatedAt ?? "") > stamp && next.updatedByName == ShiftTaskAdminDemo.editorName, "stamp moved \(next)")
+        let stale = await stError { _ = try await standIn.save(edit, badge: tag) }
+        guard case .refused(.changed, let latest)? = stale, latest?.note == "First" else { throw Failure(why: "stale stamp \(String(describing: stale))") }
+        let skipOnce = await stError { _ = try await standIn.skip(id: row.id, date: stToday, skip: true, badge: tag) }
+        try expect(skipOnce == .refused(.badAssignment, latest: nil), "skip of a one-day row")
+
+        let daily = try await standIn.save(["task_id": .string("demo-open-1"), "repeat": .string("daily"),
+                                            "shift": .string("closing")], badge: tag)
+        try expect(daily?.shift == nil, "an opening task's shift is fixed by its part")
+        let wrongDay = await stError {
+            _ = try await standIn.override(id: daily?.id ?? "", date: "2026-12-06", assignment: ["task_id": .string("demo-open-1"), "note": .string("x")], badge: tag)
+        }
+        try expect(wrongDay == nil, "override on a day it applies")
+        let skipped = await stError {
+            _ = try await standIn.override(id: daily?.id ?? "", date: "2026-12-06", assignment: ["task_id": .string("demo-open-1"), "note": .string("x")], badge: tag)
+        }
+        try expect(skipped == .refused(.badAssignment, latest: nil), "override on a day it already skips")
+        let noTask = await stError {
+            _ = try await standIn.override(id: daily?.id ?? "", date: stToday, assignment: ["note": .string("x")], badge: tag)
+        }
+        try expect(noTask == .refused(.badAssignment, latest: nil), "override without task or words")
+        try await standIn.delete(id: "not-there", badge: tag)
+
+        while standIn.rows.count < ShiftAdmin.rowLimit {
+            _ = try await standIn.save(good, badge: tag)
+        }
+        try expect(await refused(good) == .tooMany, "the 300 cap")
+        let list = try await standIn.list(from: stToday, to: stToday)
+        try expect(list.assignments.count == ShiftAdmin.rowLimit, "rows \(list.assignments.count)")
+        let range = await stError { _ = try await standIn.list(from: stToday, to: "2027-03-01") }
+        try expect(range == .refused(.badRange, latest: nil), "range")
+        try expect(standIn.writeBadges.allSatisfy { !$0.isEmpty }, "a write without a badge")
+        return nil
+    }
+
+    // MARK: (st11) the model: add, edit, override
+
+    static func stModelAddEdit() async throws -> String? {
+        let (model, standIn, kiosk) = await stModel()
+        try expect(model.screen == .list && model.canEditDay && model.selectedDate == stToday, "not loaded: \(model.screen)")
+        try expect(model.dayItems.count == 6 && model.countLine == "6 tasks assigned"
+                   && model.progressLine == "3 of 6 done so far today", "day \(model.dayItems.map(\.text))")
+        try expect(model.daySections.map(\.title) == ["Opening shift", "Every shift", "Closing shift"], "sections")
+        try expect(model.updatedLine == ShiftAdmin.updatedLine(stNow) && model.repeatingTabTitle == "Repeating tasks (6)",
+                   "lines \(model.repeatingTabTitle)")
+
+        // Add an own task, just this day.
+        model.openAddOwnTask()
+        try expect(!model.canReviewEditorChange && model.editorProblems.text == "Write the task.", "empty form")
+        model.updateForm { $0.text = "Fold the yoga blankets"; $0.atTime = "15:00" }
+        model.reviewEditorChange()
+        try expect(model.confirmation?.summary == ["Add Fold the yoga blankets at 3:00 PM"]
+                   && model.confirmation?.options.count == 3 && model.confirmation?.canSave == false, "add confirmation")
+        try await stConfirm(model, .justThisDay)
+        try expect(model.confirmation == nil && model.editor == nil && !model.holdsBadge, "sheet not closed")
+        try expect(model.notice == ShiftTaskAdminModel.Notice(kind: .saved, text: "Saved as Paloma Reyes. The admin portal shows it too."),
+                   "notice \(String(describing: model.notice))")
+        let added = standIn.rows.first { $0.text == "Fold the yoga blankets" }
+        try expect(added?.repeats == .once && added?.onDate == stToday && added?.updatedByName == ShiftTaskAdminDemo.editorName,
+                   "added \(String(describing: added))")
+        try expect(model.dayItems.contains { $0.text == "Fold the yoga blankets" } && kiosk.count == 1, "list or kiosk not refreshed")
+
+        // Change a one-day task to every Monday.
+        guard let water = standIn.rows.first(where: { $0.text == "Refill the water station" }) else { throw Failure(why: "water") }
+        model.openEdit(water.id)
+        try expect(!model.canReviewEditorChange, "unchanged form can be reviewed")
+        model.updateForm { $0.note = "Use the big jug" }
+        model.reviewEditorChange()
+        try await stConfirm(model, .everyWeekday)
+        let water2 = standIn.rows.first { $0.id == water.id }
+        try expect(water2?.repeats == .weekly && water2?.weekdays == [1] && water2?.note == "Use the big jug"
+                   && water2?.startsOn == nil, "every Monday \(String(describing: water2))")
+
+        // A repeating task changed for this day only: an override.
+        let desk = try stRow(standIn, task: "demo-desk-2")
+        model.openEdit(desk.id)
+        model.updateForm { $0.note = "Ask about the refunds" }
+        model.reviewEditorChange()
+        try expect(model.confirmation?.options.map(\.choice) == [.justThisDay, .everyDayItRepeats], "repeating question")
+        try await stConfirm(model, .justThisDay)
+        let deskNow = standIn.rows.first { $0.id == desk.id }
+        let copy = standIn.rows.first { $0.taskID == "demo-desk-2" && $0.repeats == .once }
+        try expect(deskNow?.skipDates == [stToday] && deskNow?.note == "Use the blue cloths", "repeating row \(String(describing: deskNow))")
+        try expect(copy?.onDate == stToday && copy?.note == "Ask about the refunds", "one-day copy \(String(describing: copy))")
+        try expect(standIn.calls.contains(ShiftAdminRPC.override), "no override call")
+
+        // Every day it repeats, on a task already ticked today.
+        let unlock = try stRow(standIn, task: "demo-open-1")
+        model.openOptions(taskID: "demo-open-1")
+        try expect(model.editor?.original?.id == unlock.id && model.editorTaskText == "Unlock the front door and turn on the lights"
+                   && model.editorFixedWhenLine == "Only the coordinator who opens sees it, because it is an opening task.", "options")
+        model.updateForm { $0.atTime = "08:15" }
+        model.reviewEditorChange()
+        model.chooseApply(.justThisDay)
+        try expect(model.confirmation?.note == ShiftAdmin.alreadyTickedLine, "already ticked note")
+        try await stConfirm(model, .everyDayItRepeats)
+        let unlockNow = standIn.rows.first { $0.id == unlock.id }
+        try expect(unlockNow?.atTime == "08:15" && unlockNow?.skipDates == [], "every day it repeats \(String(describing: unlockNow))")
+        try expect(standIn.writeBadges.count == standIn.writeCount && standIn.writeBadges.allSatisfy { $0 == ShiftTaskAdminDemo.editorTag },
+                   "every write carries the badge")
+        try expect(kiosk.count == 4, "kiosk refreshes \(kiosk.count)")
+        await model.loadHistory()
+        try expect(model.historyState == .loaded && model.historyRows.first?.sentence.hasPrefix("Paloma Reyes") == true,
+                   "history \(model.historyRows.first?.sentence ?? "none")")
+        return nil
+    }
+
+    // MARK: (st12) the model: remove and bring back
+
+    static func stModelRemove() async throws -> String? {
+        let (model, standIn, _) = await stModel()
+        let close = try stRow(standIn, task: "demo-close-2")
+        model.openEdit(close.id)
+        model.removeFromEditor()
+        try expect(model.confirmation?.sentence == "This applies to Monday, Dec 7 only." && model.confirmation?.options.isEmpty == true,
+                   "remove one-day")
+        try await stConfirm(model)
+        try expect(!standIn.rows.contains { $0.id == close.id } && model.notice?.kind == .saved, "one-day row not removed")
+
+        let unlock = try stRow(standIn, task: "demo-open-1")
+        model.openEdit(unlock.id)
+        model.removeFromEditor()
+        try await stConfirm(model, .justThisDay)
+        try expect(standIn.rows.first { $0.id == unlock.id }?.skipDates == [stToday], "skip for the day")
+        try expect(model.libraryParts.flatMap(\.groups).flatMap(\.tasks).first { $0.id == "demo-open-1" }?.isSkipped == true,
+                   "skipped line")
+
+        let red = try stRow(standIn, task: "demo-red-1")
+        model.undoSkip(taskID: "demo-red-1")
+        try expect(model.confirmation?.sentence == "This brings it back for Monday, Dec 7 only.", "undo sentence")
+        try await stConfirm(model)
+        try expect(standIn.rows.first { $0.id == red.id }?.skipDates == [], "undo")
+
+        await model.selectTab(.repeating)
+        try expect(model.repeatingGroups.first?.label == "Every day", "groups \(model.repeatingGroups.map(\.label))")
+        let item = model.repeatingGroups.flatMap(\.items).first { $0.id == unlock.id }
+        try expect(item?.skips == [stToday], "Repeating tab skips \(String(describing: item?.skips))")
+        model.bringBack(unlock.id, date: stToday)
+        try await stConfirm(model)
+        try expect(standIn.rows.first { $0.id == unlock.id }?.skipDates == [], "bring back")
+
+        let gone = try stRow(standIn, task: "demo-gone")
+        try expect(model.repeatingGroups.flatMap(\.items).first { $0.id == gone.id }?.gone == true, "gone task")
+        model.removeGoneTask(gone.id)
+        try expect(model.confirmation?.sentence == ShiftAdmin.everyDaySentence, "gone sentence")
+        try await stConfirm(model)
+        try expect(!standIn.rows.contains { $0.id == gone.id }, "gone task not removed")
+
+        await model.selectTab(.byDay)
+        model.openEdit(unlock.id)
+        model.removeFromEditor()
+        try await stConfirm(model, .justThisDay)
+        model.removeEveryDay(taskID: "demo-open-1")
+        try await stConfirm(model)
+        try expect(!standIn.rows.contains { $0.id == unlock.id }, "remove every day")
+        return nil
+    }
+
+    // MARK: (st13) the model: `changed` reopens the editor on the latest values
+
+    static func stModelChanged() async throws -> String? {
+        let (model, standIn, kiosk) = await stModel(mode: .conflict)
+        guard let water = standIn.rows.first(where: { $0.text == "Refill the water station" }) else { throw Failure(why: "water") }
+        model.openEdit(water.id)
+        model.updateForm { $0.note = "Mine" }
+        model.reviewEditorChange()
+        let writes = standIn.writeCount
+        try await stConfirm(model, .justThisDay)
+        let latest = standIn.rows.first { $0.id == water.id }
+        try expect(model.confirmation == nil && !model.holdsBadge, "confirmation still open")
+        try expect(model.editor?.notice == ShiftAdmin.changedEditorLine && model.editor?.form.note == "Changed in the admin portal"
+                   && model.editor?.original?.updatedAt == latest?.updatedAt, "editor not on the latest \(String(describing: model.editor))")
+        try expect(latest?.note == "Changed in the admin portal" && standIn.writeCount == writes + 1 && kiosk.count == 0, "saved over it")
+
+        // Made again, it saves on the new stamp.
+        model.updateForm { $0.note = "Mine" }
+        model.reviewEditorChange()
+        try await stConfirm(model, .justThisDay)
+        try expect(standIn.rows.first { $0.id == water.id }?.note == "Mine" && model.editor == nil, "second try")
+        return nil
+    }
+
+    // MARK: (st14) the model: a dropped connection
+
+    static func stModelDropped() async throws -> String? {
+        let (model, standIn, kiosk) = await stModel()
+        let rows = standIn.rows.count
+        standIn.dropConnectionAtWrite = standIn.writeCount + 1
+        model.openAddOwnTask()
+        model.updateForm { $0.text = "Dust the shelves" }
+        model.reviewEditorChange()
+        try await stConfirm(model, .justThisDay)
+        try expect(standIn.rows.count == rows && standIn.writeCount == 1, "retried or saved: \(standIn.writeCount)")
+        try expect(model.notice == ShiftTaskAdminModel.Notice(kind: .problem, text: ShiftAdmin.droppedLine) && model.editor == nil
+                   && model.confirmation == nil && !model.holdsBadge && kiosk.count == 0, "dropped notice")
+
+        standIn.isOffline = true
+        await model.refresh()
+        try expect(model.readOnlyLine == ShiftAdmin.offlineLine(asOf: model.lastLoadedAt) && !model.canEdit, "offline line")
+        model.openAddOwnTask()
+        try expect(model.editor == nil, "editing offline")
+        return nil
+    }
+
+    // MARK: (st15) the model: a partial "All"
+
+    private static let stBigGroup = ShiftLibraryGroup(groupID: "st-blue", title: "Blue room", part: "cleaning",
+                                                      tasks: (1...6).map { ShiftLibraryTask(id: "st-blue-\($0)", text: "Blue task \($0)") },
+                                                      position: 4)
+
+    static func stModelPartial() async throws -> String? {
+        let (model, standIn, kiosk) = await stModel { $0.groups.append(stBigGroup) }
+        model.setGroup(stBigGroup.id, on: true)
+        try expect(model.waitingCount == 6 && model.waitingLine == "6 changes not saved yet", "marks \(model.waitingCount)")
+        let group = model.libraryParts.flatMap(\.groups).first { $0.id == stBigGroup.id }
+        try expect(group?.countLine == "6 of 6" && group?.canAll == false && group?.canNone == true, "group row \(String(describing: group))")
+        standIn.dropConnectionAtWrite = standIn.writeCount + 4
+        model.reviewWaitingChanges()
+        try expect(model.confirmation?.summary.first == "Assign 6 tasks from Blue room", "summary")
+        try await stConfirm(model, .justThisDay)
+        // The call that dropped may have been saved too: "at least".
+        try expect(model.notice?.text == "At least 3 of 6 changes were saved before the connection dropped. The list shows what was saved.",
+                   "partial \(model.notice?.text ?? "none")")
+        try expect(standIn.rows.filter { $0.taskID?.hasPrefix("st-blue") == true }.count == 3 && model.waitingCount == 0
+                   && kiosk.count == 1, "rows or marks")
+
+        // The badge taken off the list partway.
+        model.setGroup(stBigGroup.id, on: true)
+        try expect(model.waitingCount == 3, "remaining marks \(model.waitingCount)")
+        standIn.removeBadgeAtWrite = standIn.writeCount + 2
+        model.reviewWaitingChanges()
+        try await stConfirm(model, .everyDay)
+        try expect(model.notice?.text == "1 of 3 tasks were assigned before this badge was taken off the list. The list shows what was saved.",
+                   "partial badge \(model.notice?.text ?? "none")")
+        try expect(!model.holdsBadge && model.confirmation == nil, "badge kept")
+        return nil
+    }
+
+    // MARK: (st16) the model: the badge step
+
+    static func stModelBadge() async throws -> String? {
+        let (model, standIn, _) = await stModel()
+        model.openAddOwnTask()
+        model.updateForm { $0.text = "Check the first aid kit" }
+        model.reviewEditorChange()
+        model.chooseApply(.justThisDay)
+        model.saveChange()
+        let writes = standIn.writeCount
+        await model.badgeScanned("   \n")
+        try expect(model.confirmation?.step == .waitingForScan(problem: nil) && standIn.calls.last != ShiftAdminRPC.editorCheck,
+                   "an empty read was not ignored")
+
+        // Not an editor at the scan: nothing written, the step stays up.
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        try expect(model.confirmation?.step == .waitingForScan(problem: ShiftAdmin.notEditorLine), "not-editor at the scan")
+        try expect(standIn.writeCount == writes && !model.holdsBadge && model.editor != nil, "wrote at the scan")
+
+        // Taken off the list between the scan and the save: nothing
+        // written, the step stays up, another badge saves.
+        standIn.removeBadgeAtWrite = standIn.writeCount + 1
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(model.confirmation?.step == .waitingForScan(problem: ShiftAdmin.notEditorLine), "not-editor at the save")
+        try expect(!standIn.rows.contains { $0.text == "Check the first aid kit" } && !model.holdsBadge, "wrote at the save")
+        await model.badgeScanned(ShiftTaskAdminDemo.secondEditorTag)
+        try expect(model.notice?.text == "Saved as Iris Montoya. The admin portal shows it too." && !model.holdsBadge, "second editor")
+        try expect(standIn.rows.first { $0.text == "Check the first aid kit" }?.updatedByName == ShiftTaskAdminDemo.secondEditorName,
+                   "saved as")
+
+        // Go back and close clear the step; nothing is held.
+        let unlock = try stRow(standIn, task: "demo-open-1")
+        model.openEdit(unlock.id)
+        model.removeFromEditor()
+        model.chooseApply(.justThisDay)
+        model.saveChange()
+        model.goBack()
+        try expect(model.confirmation?.step == .review && !model.holdsBadge, "go back")
+        model.closeConfirmation()
+        try expect(model.confirmation == nil && model.editor != nil && !model.holdsBadge, "closed")
+        model.closeEditor()
+
+        // No connection at the scan.
+        model.openEdit(unlock.id)
+        model.removeFromEditor()
+        try await stConfirm(model, .justThisDay, tag: ShiftTaskAdminDemo.secondEditorTag)
+        try expect(standIn.rows.first { $0.id == unlock.id }?.skipDates == [stToday], "saved")
+        model.openAddOwnTask()
+        model.updateForm { $0.text = "Offline task" }
+        model.reviewEditorChange()
+        model.chooseApply(.justThisDay)
+        model.saveChange()
+        standIn.isOffline = true
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(model.confirmation?.step == .waitingForScan(problem: ShiftAdmin.badgeNoConnectionLine), "offline scan")
+        standIn.isOffline = false
+        try expect(standIn.writeBadges.allSatisfy { !$0.isEmpty }, "a write without a badge")
+        return nil
+    }
+
+    // MARK: (st17) the model: past days offer no edits
+
+    static func stModelPastDay() async throws -> String? {
+        let (model, standIn, _) = await stModel()
+        await model.selectDay("2026-12-06")
+        try expect(model.selectedDate == "2026-12-06" && model.weekDates.first == "2026-11-30" && model.isDayLoaded, "moved")
+        try expect(model.isPastDay && !model.canEditDay && model.canEdit, "past day editable")
+        try expect(model.progressLine.hasSuffix("were done") || model.dayItems.isEmpty, "progress \(model.progressLine)")
+        model.openAddOwnTask()
+        model.toggleTask("demo-open-2")
+        if let first = model.dayItems.first { model.openEdit(first.key) }
+        try expect(model.editor == nil && model.waitingCount == 0, "edits on a past day")
+        let rows = model.libraryParts.flatMap(\.groups)
+        try expect(rows.allSatisfy { !$0.canAll && !$0.canNone } && rows.flatMap(\.tasks).allSatisfy { !$0.showsOptions },
+                   "library controls on a past day")
+        await model.backToThisWeek()
+        try expect(model.selectedDate == stToday && model.canEditDay && model.isThisWeek, "back to this week")
+        await model.nextWeek()
+        try expect(model.selectedDate == "2026-12-14" && model.weekLabel == "Dec 14 to 20", "next keeps the weekday")
+        await model.previousWeek()
+        try expect(model.selectedDate == stToday && standIn.calls.filter { $0 == ShiftAdminRPC.list }.count == 5, "previous")
+        return nil
+    }
+
+    // MARK: (st18) the model: cannot edit states and the refresh rules
+
+    static func stModelStates() async throws -> String? {
+        var (model, standIn, _) = await stModel(mode: .notready)
+        try expect(model.screen == .message(ShiftAdmin.notSwitchedOnLine, .tryAgain), "not ready \(model.screen)")
+        let plan = ShiftPlan(today: stToday, assigned: [], day: [], runs: [], fetchedAt: stNow)
+        (model, _, _) = await stModel(mode: .notready, cached: plan)
+        try expect(model.screen == .cachedPlan(plan) && model.readOnlyLine == ShiftAdmin.notSwitchedOnLine, "not ready with a plan")
+
+        (model, standIn, _) = await stModel(mode: .offline)
+        try expect(model.screen == .list && model.canEdit, "offline first load")
+        await model.refresh()
+        try expect(model.screen == .list && model.readOnlyLine == ShiftAdmin.offlineLine(asOf: model.lastLoadedAt)
+                   && !model.canEdit, "offline after load \(String(describing: model.readOnlyLine))")
+        (model, standIn, _) = await stModel { $0.isOffline = true }
+        try expect(model.screen == .message(ShiftAdmin.noConnectionLine, .tryAgain), "offline, nothing loaded \(model.screen)")
+        (model, standIn, _) = await stModel(cached: plan) { $0.isOffline = true }
+        try expect(model.screen == .cachedPlan(plan) && model.readOnlyLine == ShiftAdmin.cachedPlanLine, "offline with a plan")
+        standIn.isOffline = false
+        await model.connectionRestored()
+        try expect(model.screen == .list && model.readOnlyLine == nil && model.canEdit, "back online")
+
+        let failures: [(ShiftAdminError, ShiftTaskAdminModel.Screen)] = [
+            (.notConfigured, .message(ShiftAdmin.needsCloudSyncLine, .openCloudSync)),
+            (.refused(.forbidden, latest: nil), .message(ShiftAdmin.forbiddenLine, nil)),
+            (.refused(.noManual, latest: nil), .message(ShiftAdmin.noManualLine, nil)),
+            (.unexpected(status: 500), .message(ShiftAdmin.couldNotLoadLine, .tryAgain)),
+        ]
+        for (error, want) in failures {
+            let failing = ShiftTaskAdminModel(backend: ShiftAdminFailingBackend(error), now: { stNow })
+            await failing.start()
+            failing.stop()
+            try expect(failing.screen == want, "\(error) shows \(failing.screen)")
+        }
+        let suite = "lsp.selftest.st-\(UUID().uuidString)"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let inert = SupabaseAPI(transport: FakeSupabaseServer(), credentials: CredentialStore(keychain: nil, defaultsSuite: suite))
+        let live = ShiftTaskAdminModel(backend: ShiftTaskAdminLiveBackend(api: inert, isConfigured: { false }), now: { stNow })
+        await live.start()
+        try expect(live.isRefreshTimerRunning, "timer not started")
+        live.stop()
+        try expect(!live.isRefreshTimerRunning && live.screen == .message(ShiftAdmin.needsCloudSyncLine, .openCloudSync),
+                   "live not configured \(live.screen)")
+
+        // No background read while a sheet is up.
+        (model, standIn, _) = await stModel()
+        let lists = standIn.calls.filter { $0 == ShiftAdminRPC.list }.count
+        model.openAddOwnTask()
+        await model.refreshIfIdle()
+        await model.appBecameActive()
+        try expect(standIn.calls.filter { $0 == ShiftAdminRPC.list }.count == lists, "read while the editor was up")
+        model.closeEditor()
+        await model.refreshIfIdle()
+        try expect(standIn.calls.filter { $0 == ShiftAdminRPC.list }.count == lists + 1, "no read when idle")
+
+        let test = ShiftTaskAdminModel(backend: ShiftTaskAdminStandIn(slug: "studio-dev", now: { stNow }), isDemo: true, now: { stNow })
+        try expect(test.bannerLines == [ShiftAdmin.demoLine, "You are editing test assignments (studio-dev), not the real ones."],
+                   "banners \(test.bannerLines)")
+        return nil
+    }
+
+    // MARK: (st19) the model: the remove pre-check
+
+    static func stModelRemoveCheck() async throws -> String? {
+        let (model, standIn, _) = await stModel()
+        let close = try stRow(standIn, task: "demo-close-2")
+        model.openEdit(close.id)
+        model.removeFromEditor()
+        model.saveChange()
+        standIn.portalEdit(close.id, note: "Edited in the portal")
+        let writes = standIn.writeCount
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(standIn.writeCount == writes && standIn.rows.contains { $0.id == close.id }, "removed a changed row")
+        try expect(model.editor?.notice == ShiftAdmin.changedEditorLine && model.editor?.form.note == "Edited in the portal"
+                   && model.confirmation == nil && !model.holdsBadge, "editor not reopened")
+        model.closeEditor()
+
+        await model.selectTab(.repeating)
+        let gone = try stRow(standIn, task: "demo-gone")
+        model.removeGoneTask(gone.id)
+        model.saveChange()
+        standIn.portalEdit(gone.id, note: "Still wanted")
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(standIn.rows.contains { $0.id == gone.id } && model.notice?.text == ShiftAdmin.changedOneTapLine,
+                   "one-tap changed \(model.notice?.text ?? "none")")
+        return nil
+    }
+
+    // MARK: (st20) the model: waiting ticks
+
+    static func stModelTicks() async throws -> String? {
+        let (model, standIn, _) = await stModel()
+        model.toggleTask("demo-open-2")
+        model.toggleTask("demo-open-1")
+        try expect(model.waitingLine == "2 changes not saved yet" && model.isChecked("demo-open-2") && !model.isChecked("demo-open-1"),
+                   "marks")
+        model.toggleTask("demo-open-2")
+        model.toggleTask("demo-open-2")
+        try expect(model.waitingCount == 2, "untick and tick again")
+        let row = model.libraryParts.flatMap(\.groups).flatMap(\.tasks).first { $0.id == "demo-open-1" }
+        try expect(row?.mark == .remove && row?.isChecked == false && row?.showsOptions == false, "marked row \(String(describing: row))")
+
+        await model.selectDay("2026-12-08")
+        try expect(model.discardPrompt == "Discard 2 changes that are not saved?" && model.selectedDate == stToday, "prompt")
+        model.keepWaitingChanges()
+        try expect(model.discardPrompt == nil && model.waitingCount == 2, "kept")
+
+        let unlock = try stRow(standIn, task: "demo-open-1")
+        standIn.portalEdit(unlock.id, note: "Portal")
+        await model.refreshIfIdle()
+        try expect(model.waitingCount == 1 && model.notice?.text == ShiftAdmin.droppedMarksLine(1), "dropped mark \(model.waitingCount)")
+
+        model.reviewWaitingChanges()
+        try expect(model.confirmation?.summary == ["Add Start the check-in iPad and the speakers"]
+                   && model.confirmation?.options.map(\.label) == ["Just Monday, Dec 7", "Every day"], "review")
+        try await stConfirm(model, .everyDay)
+        let added = try stRow(standIn, task: "demo-open-2")
+        try expect(added.repeats == .daily && added.startsOn == nil && model.waitingCount == 0, "every day \(added)")
+
+        model.toggleTask("demo-close-1")
+        await model.selectDay("2026-12-08")
+        await model.confirmDiscard()
+        try expect(model.selectedDate == "2026-12-08" && model.waitingCount == 0 && model.discardPrompt == nil, "discard and move")
+        return nil
+    }
+
+    // MARK: (st21) the demo content
+
+    static func stDemoContent() async throws -> String? {
+        let standIn = ShiftTaskAdminDemo.makeStandIn(mode: .basic, now: { stNow })
+        let rows = standIn.rows
+        let tasks = standIn.groups.flatMap(\.tasks)
+        try expect(tasks.count == 12 && Set(standIn.groups.map(\.part)).count == 4
+                   && standIn.groups.contains { $0.part == "cleaning" && !$0.title.isEmpty }, "library")
+        try expect(rows.count == 9 && Set(rows.map(\.repeats)) == [.once, .daily, .weekly], "rows \(rows.count)")
+        try expect(rows.contains { $0.atTime != nil } && rows.contains { $0.note != nil } && rows.contains { $0.employeeID != nil }
+                   && rows.contains { $0.taskID == "demo-close-2" } && rows.contains { $0.skipDates.contains(stToday) }
+                   && rows.contains { $0.taskID != nil && ShiftLibraryIndex(standIn.groups)[$0.taskID!] == nil }, "row kinds")
+        try expect(standIn.done[stToday]?.count == 3 && !standIn.log.isEmpty, "done and log")
+        try expect(standIn.editors.count == 2 && standIn.editors[ShiftTaskAdminDemo.otherTag] == nil
+                   && Set(standIn.editors.values.map(\.name)) == [ShiftTaskAdminDemo.editorName, ShiftTaskAdminDemo.secondEditorName],
+                   "editors")
+        try expect(ShiftTaskAdminDemo.Mode.allCases.map(\.rawValue) == ["basic", "conflict", "offline", "notready"], "modes")
+        try expect(ShiftTaskAdminDemo.makeStandIn(mode: .conflict).answerChangedNext, "conflict mode")
+        return nil
+    }
+}
+
+/// The stand-in with hooks for the self-test: an error for `editor_check`
+/// or the writes, a gate that holds list reads (read first, answered on
+/// release), and a held "Show older" page.
+final class ShiftAdminHookedBackend: ShiftTaskAdminBackend {
+    let inner: ShiftTaskAdminStandIn
+    var checkError: ShiftAdminError?
+    var writeError: ShiftAdminError?
+    var holdLists = false
+    var olderPage: [ShiftHistoryEntry]?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(_ inner: ShiftTaskAdminStandIn) { self.inner = inner }
+
+    var slug: String { inner.slug }
+
+    func release() {
+        let held = waiters
+        waiters = []
+        for waiter in held { waiter.resume() }
+    }
+
+    private func hold() async {
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func list(from: String, to: String) async throws -> ShiftAssignList {
+        let result: Result<ShiftAssignList, any Error>
+        do { result = .success(try await inner.list(from: from, to: to)) } catch { result = .failure(error) }
+        if holdLists { await hold() }
+        return try result.get()
+    }
+
+    func library() async throws -> [ShiftLibraryGroup] { try await inner.library() }
+
+    func history(limit: Int, before: Int64?) async throws -> [ShiftHistoryEntry] {
+        if before != nil, let olderPage {
+            await hold()
+            return olderPage
+        }
+        return try await inner.history(limit: limit, before: before)
+    }
+
+    func checkEditor(badge: String) async throws -> ShiftEditorIdentity {
+        if let checkError { throw checkError }
+        return try await inner.checkEditor(badge: badge)
+    }
+
+    func save(_ assignment: [String: ShiftJSON], badge: String) async throws -> ShiftAssignment? {
+        if let writeError { throw writeError }
+        return try await inner.save(assignment, badge: badge)
+    }
+
+    func delete(id: String, badge: String) async throws {
+        if let writeError { throw writeError }
+        try await inner.delete(id: id, badge: badge)
+    }
+
+    func skip(id: String, date: String, skip: Bool, badge: String) async throws -> ShiftAssignment? {
+        if let writeError { throw writeError }
+        return try await inner.skip(id: id, date: date, skip: skip, badge: badge)
+    }
+
+    func override(id: String, date: String, assignment: [String: ShiftJSON], badge: String) async throws -> ShiftAssignment? {
+        if let writeError { throw writeError }
+        return try await inner.override(id: id, date: date, assignment: assignment, badge: badge)
+    }
+}
+
+extension SyncSelfTest {
+    private final class STClock {
+        var now: Date
+        init(_ now: Date) { self.now = now }
+    }
+
+    /// The model on the hooked stand-in, loaded, with its timer stopped.
+    private static func stHookedModel(now: (() -> Date)? = nil) async -> (ShiftTaskAdminModel, ShiftAdminHookedBackend) {
+        let now = now ?? { stNow }
+        let hooked = ShiftAdminHookedBackend(ShiftTaskAdminDemo.makeStandIn(mode: .basic, now: { stNow }))
+        let model = ShiftTaskAdminModel(backend: hooked, now: now)
+        await model.start()
+        model.stop()
+        return (model, hooked)
+    }
+
+    /// Opens the editor for a new task, reviews it for just this day and
+    /// opens the badge step.
+    private static func stOpenAddConfirmation(_ model: ShiftTaskAdminModel, text: String) throws {
+        model.openAddOwnTask()
+        model.updateForm { $0.text = text }
+        model.reviewEditorChange()
+        model.chooseApply(.justThisDay)
+        model.saveChange()
+        try expect(model.confirmation?.step == .waitingForScan(problem: nil), "no badge step")
+    }
+
+    // MARK: (st22) a write goes out once
+
+    static func stWritesSentOnce() async throws -> String? {
+        let h = await signedInHarness()
+        defer { h.cleanup() }
+        let backend = ShiftTaskAdminLiveBackend(api: h.engine.api, isConfigured: { true })
+        let payload: [String: ShiftJSON] = ["text": .string("Mop"), "repeat": .string("daily")]
+        let writes: [(String, () async throws -> Void)] = [
+            (ShiftAdminRPC.save, { _ = try await backend.save(payload, badge: "1") }),
+            (ShiftAdminRPC.delete, { try await backend.delete(id: "x1", badge: "1") }),
+            (ShiftAdminRPC.skip, { _ = try await backend.skip(id: "x1", date: stToday, skip: true, badge: "1") }),
+            (ShiftAdminRPC.override, { _ = try await backend.override(id: "x1", date: stToday, assignment: payload, badge: "1") }),
+        ]
+        // A 502 can come after Postgres committed: never sent again.
+        for (function, write) in writes {
+            h.server.answerRPC(function, status: 502, body: #"{"message":"bad gateway"}"#)
+            let error = await stError(write)
+            try expect(error == .cannotTellIfSaved, "\(function) 502 \(String(describing: error))")
+            try expect(posts(h, function) == 1, "\(function) sent \(posts(h, function)) times")
+        }
+        // A 429 was not processed: once, and "nothing was saved".
+        h.server.answerRPC(ShiftAdminRPC.save, status: 429, body: #"{"message":"slow down"}"#)
+        var error = await stError { _ = try await backend.save(payload, badge: "1") }
+        try expect(error == .unexpected(status: 429) && posts(h, ShiftAdminRPC.save) == 2, "429 \(String(describing: error))")
+        try expect(ShiftAdmin.busySaveLine.contains("nothing was saved"), "429 line")
+
+        // A 2xx answer a write cannot read may still have saved.
+        h.server.answerRPC(ShiftAdminRPC.save, body: "<html>proxy</html>")
+        error = await stError { _ = try await backend.save(payload, badge: "1") }
+        try expect(error == .cannotTellIfSaved, "unreadable write \(String(describing: error))")
+        h.server.answerRPC(ShiftAdminRPC.delete, body: #"{"nope":1}"#)
+        error = await stError { try await backend.delete(id: "x1", badge: "1") }
+        try expect(error == .cannotTellIfSaved, "unreadable delete \(String(describing: error))")
+        h.server.answerRPC(ShiftAdminRPC.list, body: "<html>proxy</html>")
+        error = await stError { _ = try await backend.list(from: stToday, to: stToday) }
+        try expect(error == .unexpected(status: 200), "unreadable read \(String(describing: error))")
+
+        // Reads keep the retry.
+        h.server.answerRPC(ShiftAdminRPC.list, status: 503, body: "{}")
+        h.server.answerRPC(ShiftAdminRPC.list, status: 503, body: "{}")
+        h.server.answerRPC(ShiftAdminRPC.list, body: #"{"ok":true,"today":"2026-12-07","assignments":[],"days":{},"coordinators":[]}"#)
+        let before = posts(h, ShiftAdminRPC.list)
+        error = await stError { _ = try await backend.list(from: stToday, to: stToday) }
+        try expect(error == nil && posts(h, ShiftAdminRPC.list) == before + 3, "read not retried \(String(describing: error))")
+        return nil
+    }
+
+    // MARK: (st23) Discard moves, whatever the alert does next
+
+    static func stModelDiscardMoves() async throws -> String? {
+        let (model, _, _) = await stModel()
+        // The alert's dismissal calls Keep right after Discard.
+        model.toggleTask("demo-close-1")
+        await model.nextWeek()
+        try expect(model.discardPrompt != nil && model.selectedDate == stToday, "no prompt")
+        let needsRead = model.discardNow()
+        model.keepWaitingChanges()
+        try expect(needsRead && model.selectedDate == "2026-12-14" && model.waitingCount == 0 && model.discardPrompt == nil,
+                   "next week \(model.selectedDate)")
+        await model.loadShownWeek()
+        try expect(model.isDayLoaded && model.weekLabel == "Dec 14 to 20", "next week not read")
+
+        model.toggleTask("demo-close-1")
+        await model.backToThisWeek()
+        try expect(model.discardPrompt != nil && model.selectedDate == "2026-12-14", "no prompt for this week")
+        if model.discardNow() { model.keepWaitingChanges(); await model.loadShownWeek() } else { model.keepWaitingChanges() }
+        try expect(model.selectedDate == stToday && model.isDayLoaded && model.isThisWeek && model.waitingCount == 0, "back to this week")
+
+        model.toggleTask("demo-close-1")
+        await model.selectDay("2026-12-08")
+        try expect(!model.discardNow() && model.selectedDate == "2026-12-08" && model.waitingCount == 0, "a day in the week")
+        model.keepWaitingChanges()
+        try expect(model.selectedDate == "2026-12-08", "keep undid the move")
+        return nil
+    }
+
+    // MARK: (st24) "not switched on yet" stays until Refresh
+
+    static func stModelNotSwitchedOnStays() async throws -> String? {
+        let (model, hooked) = await stHookedModel()
+        hooked.checkError = .notSwitchedOn
+        try stOpenAddConfirmation(model, text: "Wipe the bench")
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(model.readOnlyLine == ShiftAdmin.notSwitchedOnLine && !model.canEdit && model.editor == nil, "at the scan")
+        await model.refreshIfIdle()
+        await model.appBecameActive()
+        try expect(model.readOnlyLine == ShiftAdmin.notSwitchedOnLine && !model.canEdit, "a list read cleared it")
+        await model.refresh()
+        try expect(model.readOnlyLine == nil && model.canEdit, "Refresh did not let the lead try again")
+
+        hooked.checkError = nil
+        hooked.writeError = .notSwitchedOn
+        try stOpenAddConfirmation(model, text: "Wipe the bench")
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(model.readOnlyLine == ShiftAdmin.notSwitchedOnLine && !model.canEdit, "at the save")
+        await model.refreshIfIdle()
+        try expect(model.readOnlyLine == ShiftAdmin.notSwitchedOnLine, "the after-save or timer read cleared it")
+        await model.tryAgain()
+        try expect(model.readOnlyLine == nil && model.canEdit, "Try again did not clear it")
+        return nil
+    }
+
+    // MARK: (st25) Recent changes is not read on the timer
+
+    static func stModelHistoryReads() async throws -> String? {
+        let (model, hooked) = await stHookedModel()
+        let reads = { hooked.inner.calls.filter { $0 == ShiftAdminRPC.history }.count }
+        await model.selectTab(.recentChanges)
+        try expect(reads() == 1 && model.historyState == .loaded && !model.historyEntries.isEmpty, "tab opened \(reads())")
+        await model.refreshIfIdle()
+        await model.appBecameActive()
+        await model.connectionRestored()
+        try expect(reads() == 1, "read on the timer \(reads())")
+        await model.refresh()
+        try expect(reads() == 2, "Refresh \(reads())")
+
+        // "Show older" on its way when the newest page is read again: the
+        // older page no longer joins on.
+        let fresh = model.historyEntries
+        hooked.olderPage = [ShiftHistoryEntry(id: -5, at: "2026-12-01T16:00:00Z", by: "Ana Rivera", via: "web",
+                                              action: "added", title: "Old", dates: [])]
+        let older = Task { await model.showOlderHistory() }
+        try await Task.sleep(for: .milliseconds(50))
+        await model.loadHistory()
+        hooked.release()
+        await older.value
+        try expect(model.historyEntries == fresh && !model.isLoadingOlderHistory, "older page joined a reloaded list")
+        return nil
+    }
+
+    // MARK: (st26) a read that comes back under a sheet changes nothing
+
+    static func stModelReadWaitsForSheet() async throws -> String? {
+        let (model, hooked) = await stHookedModel()
+        guard let water = hooked.inner.rows.first(where: { $0.text == "Refill the water station" }) else { throw Failure(why: "water") }
+        let seen = model.list?.row(water.id)?.note
+        hooked.inner.portalEdit(water.id, note: "Portal note")
+        hooked.holdLists = true
+        var read = Task { await model.refreshIfIdle() }
+        try await Task.sleep(for: .milliseconds(50))
+        model.openEdit(water.id)
+        hooked.holdLists = false
+        hooked.release()
+        await read.value
+        try expect(model.list?.row(water.id)?.note == seen && model.editor?.original?.note == seen, "list replaced under the editor")
+        model.closeEditor()
+        await model.refreshIfIdle()
+        try expect(model.list?.row(water.id)?.note == "Portal note", "the next read did not catch up")
+
+        // An offline answer under a sheet does not make it read only.
+        hooked.inner.isOffline = true
+        hooked.holdLists = true
+        read = Task { await model.refreshIfIdle() }
+        try await Task.sleep(for: .milliseconds(50))
+        model.openAddOwnTask()
+        hooked.holdLists = false
+        hooked.release()
+        await read.value
+        try expect(model.readOnlyLine == nil && model.canEdit, "read-only line set under the editor")
+        hooked.inner.isOffline = false
+        model.closeEditor()
+        return nil
+    }
+
+    // MARK: (st27) a badge left on the reader
+
+    static func stModelRepeatScan() async throws -> String? {
+        let clock = STClock(stNow)
+        let (model, hooked) = await stHookedModel(now: { clock.now })
+        let checks = { hooked.inner.calls.filter { $0 == ShiftAdminRPC.editorCheck }.count }
+        try stOpenAddConfirmation(model, text: "Water the plants")
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        try expect(checks() == 1 && model.confirmation?.step == .waitingForScan(problem: ShiftAdmin.notEditorLine), "refused")
+        clock.now += 1
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        clock.now += 2.5
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        try expect(checks() == 1, "a repeat called editor_check \(checks())")
+        clock.now += ShiftTaskAdminModel.repeatScanQuiet + 0.5
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        try expect(checks() == 2, "a later read was ignored \(checks())")
+        await model.badgeScanned(ShiftTaskAdminDemo.editorTag)
+        try expect(checks() == 3 && model.confirmation == nil && model.notice?.kind == .saved, "another badge")
+
+        // The refused tag goes with the confirmation.
+        try stOpenAddConfirmation(model, text: "Water the ferns")
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        try expect(checks() == 4, "refused tag kept past its confirmation \(checks())")
+        model.closeConfirmation()
+        model.closeEditor()
+        try stOpenAddConfirmation(model, text: "Water the ferns")
+        await model.badgeScanned(ShiftTaskAdminDemo.otherTag)
+        try expect(checks() == 5 && !model.holdsBadge, "closed confirmation kept the tag \(checks())")
+        return nil
+    }
+
+    // MARK: (st28) characters as Postgres counts them
+
+    static func stCharLength() async throws -> String? {
+        let thumb = "\u{1F44D}\u{1F3FD}"
+        try expect(thumb.count == 1 && ShiftAdmin.charLength(thumb) == 2, "a skin-tone emoji")
+        var form = ShiftAdmin.newForm(date: stToday)
+        form.text = String(repeating: thumb, count: 100)
+        try expect(ShiftAdmin.formProblems(form).text == nil, "200 code points refused")
+        form.text = String(repeating: thumb, count: 101)
+        try expect(ShiftAdmin.formProblems(form).text == "Keep the task under 200 characters. It has 202.",
+                   "text \(ShiftAdmin.formProblems(form).text ?? "none")")
+        form.text = "Mop"
+        form.note = String(repeating: "e\u{301}", count: 41)
+        try expect(ShiftAdmin.formProblems(form).note == "Keep the note to 80 characters. It has 82.",
+                   "note \(ShiftAdmin.formProblems(form).note ?? "none")")
+
+        let standIn = ShiftTaskAdminStandIn(now: { stNow })
+        let tag = ShiftTaskAdminDemo.editorTag
+        let ok = await stError { _ = try await standIn.save(["text": .string(String(repeating: thumb, count: 100)), "repeat": .string("daily")], badge: tag) }
+        try expect(ok == nil, "stand-in refused 200 code points \(String(describing: ok))")
+        let long = await stError { _ = try await standIn.save(["text": .string(String(repeating: thumb, count: 101)), "repeat": .string("daily")], badge: tag) }
+        try expect(long == .refused(.badAssignment, latest: nil), "stand-in text \(String(describing: long))")
+        let note = await stError {
+            _ = try await standIn.save(["text": .string("Mop"), "repeat": .string("daily"), "note": .string(String(repeating: "e\u{301}", count: 41))], badge: tag)
+        }
+        try expect(note == .refused(.badAssignment, latest: nil), "stand-in note \(String(describing: note))")
+        return nil
+    }
+
+    // MARK: (st29) leaving the section asks first
+
+    static func stModelLeaveAsks() async throws -> String? {
+        let (model, _, _) = await stModel()
+        let left = STCounter()
+        let leaveGuard = AdminLeaveGuard.shared
+        leaveGuard.attach(model)
+        defer { leaveGuard.detach(model) }
+        leaveGuard.leave { left.count += 1 }
+        try expect(left.count == 1 && model.discardPrompt == nil, "asked with nothing waiting")
+
+        model.toggleTask("demo-open-2")
+        leaveGuard.leave { left.count += 1 }
+        try expect(left.count == 1 && model.discardPrompt == "Discard 1 change that is not saved?", "did not ask")
+        model.keepWaitingChanges()
+        try expect(left.count == 1 && model.waitingCount == 1, "Keep them left or dropped")
+        leaveGuard.leave(asks: false) { left.count += 1 }
+        try expect(left.count == 2 && model.discardPrompt == nil && model.waitingCount == 1, "the section already shown")
+
+        leaveGuard.leave { left.count += 1 }
+        model.discardNow()
+        model.keepWaitingChanges()
+        try expect(left.count == 3 && model.waitingCount == 0, "Discard did not leave \(left.count)")
+        leaveGuard.detach(model)
+        leaveGuard.leave { left.count += 1 }
+        try expect(left.count == 4, "no section attached")
         return nil
     }
 }

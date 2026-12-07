@@ -42,6 +42,28 @@ nonisolated struct ShiftTaskRun: Codable, Equatable, Sendable {
     var parts: [String]
     var ticked: [String]
     var submittedAt: Date?
+    /// The same keys as `ticked`, with the time each was ticked.
+    var ticks: [String: Date] = [:]
+    /// The keys the iPad ticked; only these can be taken back from here.
+    var kioskTicked: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case punchID, parts, ticked, submittedAt, ticks, kioskTicked
+    }
+}
+
+extension ShiftTaskRun {
+    /// Written by hand so a plan cached before `ticks` / `kioskTicked`
+    /// existed still loads (both read as empty).
+    nonisolated init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        punchID = try c.decode(UUID.self, forKey: .punchID)
+        parts = try c.decode([String].self, forKey: .parts)
+        ticked = try c.decode([String].self, forKey: .ticked)
+        submittedAt = try c.decodeIfPresent(Date.self, forKey: .submittedAt)
+        ticks = try c.decodeIfPresent([String: Date].self, forKey: .ticks) ?? [:]
+        kioskTicked = try c.decodeIfPresent([String].self, forKey: .kioskTicked) ?? []
+    }
 }
 
 nonisolated struct ShiftPlan: Codable, Equatable, Sendable {
@@ -67,12 +89,25 @@ nonisolated struct ShiftLocalTicks: Equatable, Sendable {
     /// Tick time per key; a key without one uses `savedAt`.
     var times: [String: Date]
     var savedAt: Date
+    /// Ticks this iPad is taking back (a draft's pending `p_undone`).
+    var undone: [String] = []
 }
 
-/// Ticked keys and their tick times, as one sign-off row carries them.
+/// Ticked keys and their tick times, as one sign-off row carries them, and
+/// the iPad's own earlier ticks being taken back. `keys` and `undone` never
+/// share a key.
 nonisolated struct ShiftTicks: Equatable, Sendable {
     var keys: [String]
     var times: [String: Date]
+    var undone: [String] = []
+}
+
+/// A mid-shift save the server accepted: the run as stored after it.
+nonisolated struct ShiftTickResult: Equatable, Sendable {
+    var runID: UUID?
+    var submitted: Bool
+    var ticks: [String: Date]
+    var kioskTicked: [String]
 }
 
 // MARK: - Pure rules
@@ -180,16 +215,91 @@ nonisolated enum ShiftTasks {
         return ShiftTicks(keys: keys, times: times)
     }
 
-    /// Another "Save and keep working" on the same punch: the draft grows.
+    /// Another "Save and keep working" on the same punch. `now.keys` are
+    /// the boxes ticked on this visit, `now.undone` the iPad's own earlier
+    /// ticks taken back on it. Keys: (draft keys plus ticked now) minus
+    /// unticked now; a key keeps its first time, an unticked one loses
+    /// it. Pending undone: (draft undone minus ticked now) plus unticked
+    /// now. Ticking a key again clears its pending undo.
     static func updatedDraft(_ draft: ShiftTicks?, saving now: ShiftTicks) -> ShiftTicks {
-        mergeTicks(draft ?? ShiftTicks(keys: [], times: [:]), adding: now)
+        let base = draft ?? ShiftTicks(keys: [], times: [:])
+        let untickedNow = Set(now.undone)
+        let merged = mergeTicks(base, adding: now)
+        let keys = merged.keys.filter { !untickedNow.contains($0) }
+        let keySet = Set(keys)
+        let tickedNow = Set(now.keys)
+        var undone = base.undone.filter { !tickedNow.contains($0) }
+        for key in now.undone where !undone.contains(key) { undone.append(key) }
+        return ShiftTicks(
+            keys: keys,
+            times: merged.times.filter { keySet.contains($0.key) },
+            undone: undone.filter { !keySet.contains($0) }
+        )
     }
 
     /// Clock-out: the final sign-off carries what was ticked now plus the
-    /// draft's keys, each with the earliest time recorded for it.
+    /// draft's keys, each with the earliest time recorded for it, minus
+    /// every key being taken back (the draft's pending ones and the ones
+    /// unticked now). `undone` of the result is what still has to reach
+    /// the server before the sign-off (an undo-only row). The same rule as
+    /// `updatedDraft`, so a key taken back earlier and ticked again now is
+    /// sent as done.
     static func foldDraft(_ draft: ShiftTicks?, intoFinal final: ShiftTicks) -> ShiftTicks {
-        guard let draft else { return final }
-        return mergeTicks(draft, adding: final)
+        updatedDraft(draft, saving: final)
+    }
+
+    /// A `day` entry that is this run's own tick of `key`: its time matches
+    /// the run's time for the key (within a second), or, when the run has
+    /// no time for it, its name is `name`. Someone else's entry never is.
+    static func isOwnDayEntry(_ entry: ShiftTaskDone, runTicks: [String: Date], name: String?) -> Bool {
+        if let runAt = runTicks[entry.key] {
+            guard let at = entry.at else { return false }
+            return abs(at.timeIntervalSince(runAt)) <= 1
+        }
+        guard let name, let entryName = entry.name else { return false }
+        return entryName == name
+    }
+
+    /// Takes `keys` back from `punchID`'s run (ticked, ticks, kiosk_ticked)
+    /// and drops their `day` entries when they are that run's own ticks.
+    static func removingTicks(_ keys: Set<String>, punchID: UUID, name: String?, from plan: ShiftPlan) -> ShiftPlan {
+        guard !keys.isEmpty else { return plan }
+        var plan = plan
+        let index = plan.runs.firstIndex { $0.punchID == punchID }
+        let runTicks = index.map { plan.runs[$0].ticks } ?? [:]
+        plan.day.removeAll { keys.contains($0.key) && isOwnDayEntry($0, runTicks: runTicks, name: name) }
+        if let index {
+            plan.runs[index].ticked.removeAll { keys.contains($0) }
+            plan.runs[index].kioskTicked.removeAll { keys.contains($0) }
+            for key in keys { plan.runs[index].ticks[key] = nil }
+        }
+        return plan
+    }
+
+    /// The cached plan after an accepted mid-shift save, until the next
+    /// pull: the punch's run becomes the run in the answer (a run with no
+    /// parts is added when the plan has none), and `day` entries of keys
+    /// taken back that were the run's own ticks go. A null `run_id` (nothing
+    /// was ticked and there is no run) leaves the plan alone.
+    static func applyTick(_ plan: ShiftPlan, punchID: UUID, answer: ShiftTickResult, undone: [String],
+                          name: String?, savedAt: Date) -> ShiftPlan {
+        guard answer.runID != nil else { return plan }
+        let gone = Set(undone).subtracting(answer.ticks.keys)
+        var plan = removingTicks(gone, punchID: punchID, name: name, from: plan)
+        let index: Int
+        if let found = plan.runs.firstIndex(where: { $0.punchID == punchID }) {
+            index = found
+        } else {
+            plan.runs.append(ShiftTaskRun(punchID: punchID, parts: [], ticked: [], submittedAt: nil))
+            index = plan.runs.count - 1
+        }
+        plan.runs[index].ticks = answer.ticks
+        plan.runs[index].ticked = answer.ticks.keys.sorted()
+        plan.runs[index].kioskTicked = answer.kioskTicked
+        if answer.submitted, plan.runs[index].submittedAt == nil {
+            plan.runs[index].submittedAt = savedAt
+        }
+        return plan
     }
 
     /// "Ana R.": first name and last initial, never a full last name. Nil
@@ -206,11 +316,24 @@ nonisolated enum ShiftTasks {
     /// the plan's day count. A key the server's day list already has keeps
     /// the server's entry; otherwise the earliest local tick wins. Never
     /// adds a task, so counts can't exceed the total.
+    ///
+    /// A row's pending undone keys come off first: out of its punch's run
+    /// and, when they were that run's own ticks, out of `day`
+    /// (`removingTicks`). A key that punch is taking back is never laid on
+    /// again.
     static func overlay(_ plan: ShiftPlan, local: [ShiftLocalTicks]) -> ShiftPlan {
+        let today = local.filter { chicagoDay($0.savedAt) == plan.today }
+        var plan = plan
+        var undoneByPunch: [UUID: Set<String>] = [:]
+        for ticks in today where !ticks.undone.isEmpty {
+            plan = removingTicks(Set(ticks.undone), punchID: ticks.punchID, name: ticks.name, from: plan)
+            undoneByPunch[ticks.punchID, default: []].formUnion(ticks.undone)
+        }
         let serverDone = Set(plan.day.map(\.key))
         var added: [String: ShiftTaskDone] = [:]
-        for ticks in local where chicagoDay(ticks.savedAt) == plan.today {
-            for key in ticks.keys where !serverDone.contains(key) {
+        for ticks in today {
+            let undone = undoneByPunch[ticks.punchID] ?? []
+            for key in ticks.keys where !serverDone.contains(key) && !undone.contains(key) {
                 let at = ticks.times[key] ?? ticks.savedAt
                 if let existing = added[key], (existing.at ?? .distantFuture) <= at { continue }
                 added[key] = ShiftTaskDone(key: key, name: ticks.name, at: at)
@@ -367,11 +490,18 @@ nonisolated enum ShiftTasks {
 
         let runs = (wire.runs?.compactMap(\.value) ?? []).compactMap { run -> ShiftTaskRun? in
             guard let raw = run.punchID, let punchID = UUID(uuidString: raw) else { return nil }
+            var ticks: [String: Date] = [:]
+            for (key, raw) in run.ticks ?? [:] {
+                guard let raw = raw.value, let at = SupabaseDate.parse(raw) else { continue }
+                ticks[key.lowercased()] = at
+            }
             return ShiftTaskRun(
                 punchID: punchID,
                 parts: run.parts?.compactMap(\.value) ?? [],
                 ticked: (run.ticked?.compactMap(\.value) ?? []).map { $0.lowercased() },
-                submittedAt: run.submittedAt.flatMap(SupabaseDate.parse)
+                submittedAt: run.submittedAt.flatMap(SupabaseDate.parse),
+                ticks: ticks,
+                kioskTicked: (run.kioskTicked?.compactMap(\.value) ?? []).map { $0.lowercased() }
             )
         }
 
@@ -381,6 +511,36 @@ nonisolated enum ShiftTasks {
     private static func isDayString(_ raw: String) -> Bool {
         raw.count == 10 && raw.enumerated().allSatisfy { index, c in
             index == 4 || index == 7 ? c == "-" : c.isASCII && c.isNumber
+        }
+    }
+
+    /// What to do with a mid-shift save after the server answered it.
+    enum TickOutcome: Equatable {
+        case accepted(ShiftTickResult)
+        /// `bad-punch` / `bad-done`: will never get better.
+        case rejected(String)
+        /// `forbidden`, `no-manual`, or an answer we can't read.
+        case retryLater
+    }
+
+    static func tickOutcome(_ data: Data) -> TickOutcome {
+        guard let answer = try? JSONDecoder().decode(ShiftTickAnswer.self, from: data) else { return .retryLater }
+        if answer.ok == true {
+            var ticks: [String: Date] = [:]
+            for (key, raw) in answer.ticks ?? [:] {
+                guard let raw = raw.value, let at = SupabaseDate.parse(raw) else { continue }
+                ticks[key.lowercased()] = at
+            }
+            return .accepted(ShiftTickResult(
+                runID: answer.runID.flatMap(UUID.init(uuidString:)),
+                submitted: answer.submitted ?? false,
+                ticks: ticks,
+                kioskTicked: (answer.kioskTicked?.compactMap(\.value) ?? []).map { $0.lowercased() }
+            ))
+        }
+        switch answer.reason {
+        case "bad-punch", "bad-done": return .rejected(answer.reason ?? "")
+        default: return .retryLater
         }
     }
 
@@ -416,6 +576,10 @@ nonisolated struct ShiftTasksBoard: Equatable {
         /// Non-nil when the task was already done before this screen; such
         /// a row shows ticked and can't be unticked here.
         var done: ShiftTaskDone?
+        /// Done, and this iPad's own tick for this punch (the run's
+        /// `kioskTicked` or the local draft) on a run not signed off: the
+        /// coordinator may take it back here.
+        var mine = false
         var id: String { task.key }
     }
 
@@ -423,11 +587,19 @@ nonisolated struct ShiftTasksBoard: Equatable {
     /// The punch's own run was already signed off (on a phone).
     var signedOffElsewhere: Bool
 
-    init(plan: ShiftPlan, punchID: UUID, employeeID: UUID? = nil, opened: Bool, closing: Bool) {
+    /// `draftKeys`: this punch's local mid-shift draft `doneKeys`.
+    init(plan: ShiftPlan, punchID: UUID, employeeID: UUID? = nil, opened: Bool, closing: Bool, draftKeys: [String] = []) {
         let done = ShiftTasks.doneBy(plan: plan, punchID: punchID)
+        let run = plan.run(for: punchID)
+        let signedOff = run?.submittedAt != nil
+        let ownTicks = Set(run?.kioskTicked ?? []).union(draftKeys)
         rows = ShiftTasks.applicable(plan.assigned, opened: opened, closing: closing, employeeID: employeeID)
-            .map { Row(task: $0, done: done[$0.key]) }
-        signedOffElsewhere = plan.run(for: punchID)?.submittedAt != nil
+            .map { task in
+                let doneEntry = done[task.key]
+                return Row(task: task, done: doneEntry,
+                           mine: doneEntry != nil && !signedOff && ownTicks.contains(task.key))
+            }
+        signedOffElsewhere = signedOff
     }
 
     /// Keys this screen may send: ticked here and not already done.
@@ -435,12 +607,21 @@ nonisolated struct ShiftTasksBoard: Equatable {
         rows.filter { $0.done == nil && ticked.contains($0.task.key) }.map(\.task.key)
     }
 
-    func doneCount(ticked: Set<String>) -> Int {
-        rows.filter { $0.done != nil || ticked.contains($0.task.key) }.count
+    /// The iPad's own earlier ticks taken back here.
+    func untickedHere(_ unticked: Set<String>) -> [String] {
+        rows.filter { $0.mine && unticked.contains($0.task.key) }.map(\.task.key)
     }
 
-    func openCount(ticked: Set<String>) -> Int {
-        rows.count - doneCount(ticked: ticked)
+    /// A row of mine taken back here counts as open.
+    func doneCount(ticked: Set<String>, unticked: Set<String> = []) -> Int {
+        rows.filter { row in
+            if row.done != nil { return !(row.mine && unticked.contains(row.task.key)) }
+            return ticked.contains(row.task.key)
+        }.count
+    }
+
+    func openCount(ticked: Set<String>, unticked: Set<String> = []) -> Int {
+        rows.count - doneCount(ticked: ticked, unticked: unticked)
     }
 }
 
@@ -477,6 +658,9 @@ struct ShiftTasksForm: Equatable {
     /// When each box was ticked by a tap on this screen. A box that arrives
     /// already done has no entry; unticking removes it.
     var tickedAt: [String: Date] = [:]
+    /// The iPad's own earlier ticks taken back on this visit (rows the
+    /// board marks `mine`).
+    var unticked: Set<String> = []
     var note = ""
 
     var opened: Bool { part.opened }
@@ -490,6 +674,15 @@ struct ShiftTasksForm: Equatable {
         } else {
             ticked.insert(key)
             tickedAt[key] = now
+        }
+    }
+
+    /// A tap on a box of mine that arrived done: take it back, or keep it.
+    mutating func toggleMine(_ key: String) {
+        if unticked.contains(key) {
+            unticked.remove(key)
+        } else {
+            unticked.insert(key)
         }
     }
 }

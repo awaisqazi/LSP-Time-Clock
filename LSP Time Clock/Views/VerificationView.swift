@@ -146,7 +146,11 @@ struct VerificationView: View {
 
     private func shiftTasksBoard(opened: Bool, closing: Bool) -> ShiftTasksBoard? {
         guard let openLog, let plan = usableShiftPlan(for: openLog) else { return nil }
-        return ShiftTasksBoard(plan: plan, punchID: openLog.id, employeeID: openLog.employee?.id, opened: opened, closing: closing)
+        let punchID = openLog.id
+        // The local draft's ticks can be taken back here like the run's.
+        let draftKeys = localSignoffs.first { $0.punchID == punchID && !$0.isFinal }?.doneKeys ?? []
+        return ShiftTasksBoard(plan: plan, punchID: punchID, employeeID: openLog.employee?.id,
+                               opened: opened, closing: closing, draftKeys: draftKeys)
     }
 
     /// Today's plan when it applies to `openLog`: a coordinator clock-out
@@ -648,7 +652,7 @@ struct VerificationView: View {
     }
 
     private var openTasksMessage: String {
-        let open = visibleShiftTasks?.openCount(ticked: shiftTasks.ticked) ?? 0
+        let open = visibleShiftTasks?.openCount(ticked: shiftTasks.ticked, unticked: shiftTasks.unticked) ?? 0
         let tasks = open == 1 ? "1 assigned task is" : "\(open) assigned tasks are"
         return "\(tasks) still open and there's no note. You can still clock out, but tasks that are often left undone without a note are noted for the studio chair."
     }
@@ -750,8 +754,11 @@ struct VerificationView: View {
     /// (or rolled back) with it. Ticks are only the ones made here.
     ///
     /// Mid-shift saves are folded in: the final row carries their keys and
-    /// tick times too, and the draft is deleted in the same save, so a
-    /// shift ends with exactly one final row.
+    /// tick times too, minus every tick being taken back, so a shift ends
+    /// with exactly one final row. The server ignores `p_undone` once the
+    /// run is signed off, so when ticks are being taken back the draft
+    /// stays as an undo-only row that sorts (and is sent) first; otherwise
+    /// it is deleted in the same save.
     private func recordShiftSignoff(for punch: PunchLog) {
         guard punch.id == openLog?.id else { return }
         let draft = shiftDraft(for: punch.id)
@@ -760,11 +767,13 @@ struct VerificationView: View {
         // goes up with the clock-out so the saved work is not lost.
         guard board != nil || draft != nil else { return }
         let done = board?.tickedHere(shiftTasks.ticked) ?? []
-        let now = ShiftTicks(keys: done, times: ShiftTasks.doneTimes(shiftTasks.tickedAt, done: done))
-        let folded = ShiftTasks.foldDraft(
-            draft.map { ShiftTicks(keys: $0.doneKeys, times: $0.doneAt) },
-            intoFinal: now
+        let now = ShiftTicks(
+            keys: done,
+            times: ShiftTasks.doneTimes(shiftTasks.tickedAt, done: done),
+            undone: board?.untickedHere(shiftTasks.unticked) ?? []
         )
+        let folded = ShiftTasks.foldDraft(draft?.ticks, intoFinal: now)
+        let signedAt = Date()
         var part = shiftTasks.part
         if board == nil, !shiftTasks.partsChosen {
             let defaults = ShiftTasks.defaultParts(for: punch, plan: syncEngine.shiftPlan, in: modelContext)
@@ -778,10 +787,35 @@ struct VerificationView: View {
             doneKeys: folded.keys,
             note: ShiftTasks.cleanNote(shiftTasks.note),
             // Only boxes ticked on this iPad, and only those being sent.
+            signedAt: signedAt,
             doneAt: folded.times,
             doneByName: shortName(for: punch)
         ))
-        if let draft { modelContext.delete(draft) }
+        if folded.undone.isEmpty {
+            if let draft { modelContext.delete(draft) }
+            return
+        }
+        let undoAt = signedAt.addingTimeInterval(-0.001)
+        if let draft {
+            draft.doneKeys = []
+            draft.doneAt = [:]
+            draft.undoneKeys = folded.undone
+            draft.signedAt = undoAt
+            draft.needsSync = true
+            draft.rejectedReason = nil
+        } else {
+            modelContext.insert(ShiftSignoff(
+                punchID: punch.id,
+                opened: false,
+                closing: false,
+                doneKeys: [],
+                note: nil,
+                signedAt: undoAt,
+                isFinal: false,
+                doneByName: shortName(for: punch),
+                undoneKeys: folded.undone
+            ))
+        }
     }
 
     /// This punch's mid-shift draft, if any (at most one).
@@ -799,29 +833,29 @@ struct VerificationView: View {
         return ShiftTasks.shortName(first: person.firstName, last: person.lastName)
     }
 
-    /// "Save and keep working": stores the boxes ticked on this visit in
-    /// the punch's one draft row and goes home. No punch, so no
-    /// announcement gate, no note, no "tasks left" question.
+    /// "Save and keep working": stores the boxes ticked on this visit, and
+    /// the iPad's own earlier ticks taken back on it, in the punch's one
+    /// draft row and goes home. No punch, so no announcement gate, no
+    /// note, no "tasks left" question.
     private func saveAndKeepWorking() {
         guard !isSaving, let openLog, let board = visibleShiftTasks else { return }
         coordinator.userActivity()
         let done = board.tickedHere(shiftTasks.ticked)
-        guard !done.isEmpty else {
+        let undone = board.untickedHere(shiftTasks.unticked)
+        guard !done.isEmpty || !undone.isEmpty else {
             Feedback.tap()
             coordinator.goHome()
             return
         }
         isSaving = true
         let now = Date()
-        let saving = ShiftTicks(keys: done, times: ShiftTasks.doneTimes(shiftTasks.tickedAt, done: done))
+        let saving = ShiftTicks(keys: done, times: ShiftTasks.doneTimes(shiftTasks.tickedAt, done: done), undone: undone)
         let draft = shiftDraft(for: openLog.id)
-        let merged = ShiftTasks.updatedDraft(
-            draft.map { ShiftTicks(keys: $0.doneKeys, times: $0.doneAt) },
-            saving: saving
-        )
+        let merged = ShiftTasks.updatedDraft(draft?.ticks, saving: saving)
         if let draft {
             draft.doneKeys = merged.keys
             draft.doneAt = merged.times
+            draft.undoneKeys = merged.undone
             draft.signedAt = now
             draft.needsSync = true
             draft.rejectedReason = nil
@@ -836,7 +870,8 @@ struct VerificationView: View {
                 signedAt: now,
                 doneAt: merged.times,
                 isFinal: false,
-                doneByName: shortName(for: openLog)
+                doneByName: shortName(for: openLog),
+                undoneKeys: merged.undone
             ))
         }
         do {
@@ -935,7 +970,7 @@ struct VerificationView: View {
         guard canConfirm, !isSaving else { return }
         // Tasks left open with no note: ask once, never block.
         if !leavesTasksOpen, let board = visibleShiftTasks,
-           board.openCount(ticked: shiftTasks.ticked) > 0,
+           board.openCount(ticked: shiftTasks.ticked, unticked: shiftTasks.unticked) > 0,
            ShiftTasks.cleanNote(shiftTasks.note) == nil {
             isAskingAboutOpenTasks = true
             return

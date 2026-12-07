@@ -228,6 +228,11 @@ final class ShiftSignoff {
     /// Short name of who ticked ("Ana R."), so a locally saved tick can
     /// show who did it before the server's plan knows.
     var doneByName: String? = nil
+    /// Draft only: this iPad's own earlier ticks being taken back, sent as
+    /// `p_undone` with the next mid-shift save. Cleared once accepted. A
+    /// draft with no `doneKeys` and only these is an undo-only row, written
+    /// at clock-out so the undo reaches the server before the sign-off.
+    var undoneKeys: [String] = []
 
     var needsSync: Bool = true
     /// Set when the server refused the sign-off for good (`bad-punch`,
@@ -243,7 +248,8 @@ final class ShiftSignoff {
         signedAt: Date = Date(),
         doneAt: [String: Date] = [:],
         isFinal: Bool = true,
-        doneByName: String? = nil
+        doneByName: String? = nil,
+        undoneKeys: [String] = []
     ) {
         self.id = UUID()
         self.punchID = punchID
@@ -257,11 +263,19 @@ final class ShiftSignoff {
         self.doneAtData = Self.encodeDoneAt(doneAt)
         self.isFinal = isFinal
         self.doneByName = doneByName
+        self.undoneKeys = undoneKeys
     }
+
+    /// A draft that only takes ticks back (see `undoneKeys`).
+    var isUndoOnly: Bool { !isFinal && doneKeys.isEmpty && !undoneKeys.isEmpty }
+
+    /// What this row carries, for the pure draft rules.
+    var ticks: ShiftTicks { ShiftTicks(keys: doneKeys, times: doneAt, undone: undoneKeys) }
 
     /// What this row says is done, for `ShiftTasks.overlay`.
     var localTicks: ShiftLocalTicks {
-        ShiftLocalTicks(punchID: punchID, name: doneByName, keys: doneKeys, times: doneAt, savedAt: signedAt)
+        ShiftLocalTicks(punchID: punchID, name: doneByName, keys: doneKeys, times: doneAt, savedAt: signedAt,
+                        undone: isFinal ? [] : undoneKeys)
     }
 
     /// Tick times by key; empty for older rows and for sign-offs with no

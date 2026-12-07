@@ -164,6 +164,10 @@ final class SyncEngine {
     /// True while `refreshShiftPlanIfStale` is fetching, so idle refreshes
     /// never overlap.
     @ObservationIgnored var isRefreshingShiftPlan = false
+    /// Set when `studio_ops_kiosk_tick` answered "function not found":
+    /// mid-shift saves are not tried again before this time, so a queued
+    /// draft doesn't cost a 404 on every sync run. In memory only.
+    @ObservationIgnored var shiftTickUnavailableUntil: Date?
 
     /// Persisted bookkeeping (watermarks, quarantine, conflicts, skipped rows,
     /// last success…). Observable through the store.

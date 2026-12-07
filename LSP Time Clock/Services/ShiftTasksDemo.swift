@@ -15,6 +15,10 @@ enum ShiftTasksDemo {
     static let launchArgument = "-shiftTasksDemo"
     /// Bea Castellano, a coordinator in `DemoRosterSeeder`.
     static let coordinatorTag = "0010741377"
+    /// Frida Ortega, a coordinator seeded already on the clock, with one
+    /// task the iPad ticked earlier: badge her in to see a mid-shift save
+    /// that can be taken back.
+    static let openCoordinatorTag = "0010743411"
 
     static var isActive: Bool {
         ProcessInfo.processInfo.arguments.contains(launchArgument)
@@ -25,21 +29,39 @@ enum ShiftTasksDemo {
         let context = container.mainContext
         DemoRosterSeeder.seedForShiftTasksDemo(in: context)
         let coordinatorID = EmployeeLookup.byRFID(coordinatorTag, in: context)?.id
-        engine.shiftPlan = plan(coordinatorID: coordinatorID)
+        let now = Date()
+        var openPunch: PunchLog?
+        if let frida = EmployeeLookup.byRFID(openCoordinatorTag, in: context), !frida.isCurrentlyClockedIn {
+            // Two hours ago, never before the studio's midnight.
+            let startOfDay = ShiftTasks.chicagoCalendar.startOfDay(for: now)
+            let clockIn = min(now, max(startOfDay.addingTimeInterval(120), now.addingTimeInterval(-2 * 3600)))
+            let punch = PunchLog(employee: frida, clockInTime: clockIn, shiftRole: .coordinator, scheduledClasses: 0)
+            context.insert(punch)
+            frida.isCurrentlyClockedIn = true
+            try? context.save()
+            openPunch = punch
+        }
+        engine.shiftPlan = plan(now: now, coordinatorID: coordinatorID,
+                                openCoordinatorID: openPunch?.employee?.id, openPunchID: openPunch?.id)
         print("[ShiftTasksDemo] Demo plan loaded for \(ShiftTasks.chicagoDay(Date())).")
     }
 
     /// About ten shared tasks across opening, every shift and closing (two
     /// with times, one with a note, one long enough to wrap), three already
     /// done by invented short names, and one personal task for
-    /// `coordinatorID`.
-    nonisolated static func plan(now: Date = Date(), coordinatorID: UUID?) -> ShiftPlan {
+    /// `coordinatorID`. With `openPunchID`, one more personal task for
+    /// `openCoordinatorID`, ticked earlier on the iPad on that punch (its
+    /// run's `kioskTicked`), so the mid-shift screen has a tick to take
+    /// back. Personal tasks are not on the idle panel, so it still reads
+    /// 3 of 10.
+    nonisolated static func plan(now: Date = Date(), coordinatorID: UUID?,
+                                 openCoordinatorID: UUID? = nil, openPunchID: UUID? = nil) -> ShiftPlan {
         func task(_ key: String, _ text: String, when: String? = nil, time: String? = nil,
                   note: String? = nil, part: String? = nil, room: String? = nil, employeeID: UUID? = nil) -> ShiftTask {
             ShiftTask(key: key, text: text, note: note, time: time, when: when,
                       part: part ?? when ?? "shift", groupTitle: room, employeeID: employeeID)
         }
-        let assigned = [
+        var assigned = [
             task("demo-o1", "Unlock the front door and turn on the lights", when: "opening", time: "08:30"),
             task("demo-o2", "Start the check-in iPad and the speakers", when: "opening"),
             task("demo-o3", "Fill the water station", when: "opening"),
@@ -58,12 +80,20 @@ enum ShiftTasksDemo {
         func earlier(minutes: Double) -> Date {
             min(now, max(startOfDay.addingTimeInterval(60), now.addingTimeInterval(-minutes * 60)))
         }
-        let day = [
+        var day = [
             ShiftTaskDone(key: "demo-o1", name: "Ana R.", at: earlier(minutes: 190)),
             ShiftTaskDone(key: "demo-o2", name: "Luz M.", at: earlier(minutes: 175)),
             ShiftTaskDone(key: "demo-s1", name: "Ana R.", at: earlier(minutes: 60)),
         ]
-        return ShiftPlan(today: ShiftTasks.chicagoDay(now), assigned: assigned, day: day, runs: [], fetchedAt: now)
+        var runs: [ShiftTaskRun] = []
+        if let openPunchID {
+            assigned.append(task("demo-p2", "Check the lost and found box", employeeID: openCoordinatorID))
+            let at = earlier(minutes: 45)
+            day.append(ShiftTaskDone(key: "demo-p2", name: "Frida O.", at: at))
+            runs.append(ShiftTaskRun(punchID: openPunchID, parts: [], ticked: ["demo-p2"], submittedAt: nil,
+                                     ticks: ["demo-p2": at], kioskTicked: ["demo-p2"]))
+        }
+        return ShiftPlan(today: ShiftTasks.chicagoDay(now), assigned: assigned, day: day, runs: runs, fetchedAt: now)
     }
 }
 #endif

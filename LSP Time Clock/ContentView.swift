@@ -43,6 +43,12 @@ struct ContentView: View {
             if ProcessInfo.processInfo.arguments.contains(DemoRosterSeeder.openAdminPINArgument) {
                 coordinator.go(to: .adminPIN)
             }
+            // `-shiftTasksAdminDemo <mode>`: straight into the admin area on
+            // Shift Tasks, on the in-memory demo stand-in. No PIN typing.
+            if ShiftTaskAdminDemo.isActive {
+                coordinator.adminSection = .shiftTasks
+                coordinator.go(to: .admin)
+            }
         }
         #endif
     }

@@ -17,6 +17,9 @@ nonisolated enum SupabaseTable {
 nonisolated enum SupabaseRPC {
     static let shiftPlan = "studio_ops_kiosk_plan"
     static let shiftSignoff = "studio_ops_kiosk_signoff"
+    /// Mid-shift save: ticks (and takes back the iPad's own ticks) without
+    /// signing the shift off.
+    static let shiftTick = "studio_ops_kiosk_tick"
 }
 
 // MARK: - Inbound rows
@@ -401,11 +404,16 @@ nonisolated struct ShiftPlanWire: Decodable {
         var parts: [Lenient<String>]?
         var ticked: [Lenient<String>]?
         var submittedAt: String?
+        /// Key to ISO time; absent from older answers.
+        var ticks: [String: Lenient<String>]?
+        /// Keys the iPad ticked (and may take back); absent from older answers.
+        var kioskTicked: [Lenient<String>]?
 
         enum CodingKeys: String, CodingKey {
-            case parts, ticked
+            case parts, ticked, ticks
             case punchID = "punch_id"
             case submittedAt = "submitted_at"
+            case kioskTicked = "kiosk_ticked"
         }
 
         init(from decoder: any Decoder) throws {
@@ -414,6 +422,8 @@ nonisolated struct ShiftPlanWire: Decodable {
             parts = c.lenient([Lenient<String>].self, .parts)
             ticked = c.lenient([Lenient<String>].self, .ticked)
             submittedAt = c.lenient(String.self, .submittedAt)
+            ticks = c.lenient([String: Lenient<String>].self, .ticks)
+            kioskTicked = c.lenient([Lenient<String>].self, .kioskTicked)
         }
     }
 }
@@ -430,7 +440,8 @@ nonisolated struct ShiftPlanParams: Encodable, Sendable {
 /// sent (nulls included): PostgREST picks the function by its argument
 /// list. `p_done_at` is optional on the server and only sent when some box
 /// was ticked on the kiosk, so a sign-off without tick times is
-/// byte-for-byte the request it always was.
+/// byte-for-byte the request it always was. Mid-shift saves go through
+/// `ShiftTickParams` instead; this request never changes for them.
 nonisolated struct ShiftSignoffParams: Encodable, Sendable {
     let slug: String
     let punchID: UUID
@@ -441,21 +452,9 @@ nonisolated struct ShiftSignoffParams: Encodable, Sendable {
     let at: Date
     /// Tick time per key; only keys in `done` are ever sent.
     var doneAt: [String: Date] = [:]
-    /// `p_submit`: only ever set (to false) for a mid-shift save while
-    /// `SupabaseConfig.midShiftSaveIsLive`. Nil leaves the key out, so a
-    /// final sign-off never carries it.
-    var submit: Bool? = nil
 
-    /// `p_done_at` as sent: key to ISO 8601 UTC with fractional seconds,
-    /// only for keys in `done`; nil (argument omitted) when empty.
-    var doneAtWire: [String: String]? {
-        let sent = Set(done)
-        var wire: [String: String] = [:]
-        for (key, date) in doneAt where sent.contains(key) {
-            wire[key] = SupabaseDate.string(from: date)
-        }
-        return wire.isEmpty ? nil : wire
-    }
+    /// `p_done_at` as sent (see `ShiftDoneAtWire`).
+    var doneAtWire: [String: String]? { ShiftDoneAtWire.encode(doneAt, done: done) }
 
     enum CodingKeys: String, CodingKey {
         case slug = "p_slug"
@@ -466,7 +465,6 @@ nonisolated struct ShiftSignoffParams: Encodable, Sendable {
         case skipNote = "p_skip_note"
         case at = "p_at"
         case doneAt = "p_done_at"
-        case submit = "p_submit"
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -481,9 +479,93 @@ nonisolated struct ShiftSignoffParams: Encodable, Sendable {
         if let doneAtWire {
             try c.encode(doneAtWire, forKey: .doneAt)
         }
-        if let submit {
-            try c.encode(submit, forKey: .submit)
+    }
+}
+
+/// `p_done_at`, shared by the sign-off and the mid-shift save: key to ISO
+/// 8601 UTC with fractional seconds, only for keys in `done`; nil (the
+/// argument is left out) when nothing is left.
+nonisolated enum ShiftDoneAtWire {
+    static func encode(_ doneAt: [String: Date], done: [String]) -> [String: String]? {
+        let sent = Set(done)
+        var wire: [String: String] = [:]
+        for (key, date) in doneAt where sent.contains(key) {
+            wire[key] = SupabaseDate.string(from: date)
         }
+        return wire.isEmpty ? nil : wire
+    }
+}
+
+/// `studio_ops_kiosk_tick` parameters: a mid-shift save. `p_done` is always
+/// sent (it may be empty); `p_undone` and `p_done_at` only when they have
+/// something in them. Done and undone never share a key.
+nonisolated struct ShiftTickParams: Encodable, Sendable {
+    let slug: String
+    let punchID: UUID
+    let done: [String]
+    let undone: [String]
+    let at: Date
+    let doneAt: [String: Date]
+
+    init(slug: String, punchID: UUID, done: [String], undone: [String], at: Date, doneAt: [String: Date] = [:]) {
+        self.slug = slug
+        self.punchID = punchID
+        self.done = done
+        let ticked = Set(done)
+        self.undone = undone.filter { !ticked.contains($0) }
+        self.at = at
+        self.doneAt = doneAt
+    }
+
+    var doneAtWire: [String: String]? { ShiftDoneAtWire.encode(doneAt, done: done) }
+
+    enum CodingKeys: String, CodingKey {
+        case slug = "p_slug"
+        case punchID = "p_punch_id"
+        case done = "p_done"
+        case undone = "p_undone"
+        case at = "p_at"
+        case doneAt = "p_done_at"
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(slug, forKey: .slug)
+        try c.encode(punchID.uuidString.lowercased(), forKey: .punchID)
+        try c.encode(done, forKey: .done)
+        if !undone.isEmpty {
+            try c.encode(undone, forKey: .undone)
+        }
+        try c.encode(at, forKey: .at)
+        if let doneAtWire {
+            try c.encode(doneAtWire, forKey: .doneAt)
+        }
+    }
+}
+
+/// `studio_ops_kiosk_tick` answer, read leniently.
+nonisolated struct ShiftTickAnswer: Decodable, Sendable {
+    var ok: Bool?
+    var reason: String?
+    var runID: String?
+    var submitted: Bool?
+    var ticks: [String: Lenient<String>]?
+    var kioskTicked: [Lenient<String>]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, reason, submitted, ticks
+        case runID = "run_id"
+        case kioskTicked = "kiosk_ticked"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, .ok)
+        reason = c.lenient(String.self, .reason)
+        runID = c.lenient(String.self, .runID)
+        submitted = c.lenient(Bool.self, .submitted)
+        ticks = c.lenient([String: Lenient<String>].self, .ticks)
+        kioskTicked = c.lenient([Lenient<String>].self, .kioskTicked)
     }
 }
 

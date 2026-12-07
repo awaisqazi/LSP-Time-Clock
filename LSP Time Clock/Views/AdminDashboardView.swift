@@ -30,11 +30,14 @@ struct AdminDashboardView: View {
         Binding(
             get: { coordinator.adminSection },
             set: { newValue in
+                // Shift Tasks asks first when ticks are waiting.
+                AdminLeaveGuard.shared.leave(asks: newValue != coordinator.adminSection) {
                 coordinator.adminSection = newValue
                 // Portrait shows the sidebar as an overlay; picking a
                 // section should reveal it rather than leave the overlay up.
                 if layoutMode != .landscape {
                     withAnimation { columnVisibility = .detailOnly }
+                }
                 }
             }
         )
@@ -115,7 +118,7 @@ struct AdminDashboardView: View {
             if pendingCount > 0 {
                 Section {
                     Button {
-                        coordinator.go(to: .badgeStation())
+                        AdminLeaveGuard.shared.leave { coordinator.go(to: .badgeStation()) }
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "person.crop.circle.badge.exclamationmark")
@@ -152,8 +155,10 @@ struct AdminDashboardView: View {
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button {
+                    AdminLeaveGuard.shared.leave {
                     AdminSessionState.shared.reset()
                     coordinator.goHome()
+                    }
                 } label: {
                     Label("Lock", systemImage: "lock.fill")
                 }
@@ -171,6 +176,7 @@ struct AdminDashboardView: View {
         case .overview:   AdminOverviewView(switchTo: { coordinator.adminSection = $0 })
         case .roster:     AdminRosterView()
         case .timesheets: AdminTimesheetsView()
+        case .shiftTasks: AdminShiftTasksView()
         case .audit:      AdminAuditView()
         case .sync:       AdminSyncView()
         case .appearance: AdminAppearanceView()
@@ -182,6 +188,7 @@ enum AdminSection: String, CaseIterable, Identifiable, Hashable {
     case overview
     case roster
     case timesheets
+    case shiftTasks
     case audit
     case sync
     case appearance
@@ -193,6 +200,7 @@ enum AdminSection: String, CaseIterable, Identifiable, Hashable {
         case .overview:   "Overview"
         case .roster:     "Roster"
         case .timesheets: "Timesheets"
+        case .shiftTasks: "Shift Tasks"
         case .audit:      "Audit"
         case .sync:       "Cloud Sync"
         case .appearance: "Appearance"
@@ -204,6 +212,7 @@ enum AdminSection: String, CaseIterable, Identifiable, Hashable {
         case .overview:   "square.grid.2x2.fill"
         case .roster:     "person.2.fill"
         case .timesheets: "calendar"
+        case .shiftTasks: "checklist"
         case .audit:      "exclamationmark.triangle.fill"
         case .sync:       "arrow.triangle.2.circlepath.icloud"
         case .appearance: "paintpalette.fill"

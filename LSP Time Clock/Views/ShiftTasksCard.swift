@@ -25,8 +25,8 @@ struct ShiftTasksCard: View {
     @FocusState private var noteFocused: Bool
 
     private var isCompact: Bool { hSizeClass == .compact }
-    private var doneCount: Int { board.doneCount(ticked: form.ticked) }
-    private var openCount: Int { board.openCount(ticked: form.ticked) }
+    private var doneCount: Int { board.doneCount(ticked: form.ticked, unticked: form.unticked) }
+    private var openCount: Int { board.openCount(ticked: form.ticked, unticked: form.unticked) }
     private var countLine: String { "\(doneCount) of \(board.rows.count) done" }
 
     /// Signed off on a phone with nothing left: a summary, nothing to do.
@@ -144,15 +144,22 @@ struct ShiftTasksCard: View {
 
     private func taskRow(_ row: ShiftTasksBoard.Row) -> some View {
         let p = theme.palette
-        let locked = row.done != nil
-        let isOn = locked || form.ticked.contains(row.task.key)
+        // Done by someone else, on a phone, or on a signed-off run: read
+        // only. The iPad's own earlier tick (`mine`) can be taken back.
+        let locked = row.done != nil && !row.mine
+        let takenBack = row.mine && form.unticked.contains(row.task.key)
+        let isOn = (row.done != nil && !takenBack) || form.ticked.contains(row.task.key)
         let detail = ShiftTasks.detailLine(row.task)
-        let doneLine: String? = if let done = row.done { Self.doneLabel(done) } else { nil }
+        let doneLine: String? = if let done = row.done, !takenBack { Self.doneLabel(done) } else { nil }
 
         return Button {
             guard !locked else { return }
             Feedback.tap()
-            form.toggle(row.task.key)
+            if row.mine {
+                form.toggleMine(row.task.key)
+            } else {
+                form.toggle(row.task.key)
+            }
             onActivity()
         } label: {
             HStack(alignment: .top, spacing: 14) {
@@ -201,7 +208,7 @@ struct ShiftTasksCard: View {
         .accessibilityLabel([row.task.text, detail].compactMap { $0 }.joined(separator: ", "))
         .accessibilityValue(doneLine ?? (isOn ? "Done" : "Not done"))
         .accessibilityAddTraits(isOn ? [.isToggle, .isSelected] : [.isToggle])
-        .accessibilityHint(locked ? "Already done today" : "")
+        .accessibilityHint(locked ? "Already done today" : (row.mine && isOn ? "Tap to untick" : ""))
     }
 
     private var noteField: some View {

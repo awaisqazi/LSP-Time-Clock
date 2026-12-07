@@ -500,6 +500,13 @@ actor SupabaseAPI {
         return try await restData(method: "POST", table: "rpc/\(function)", query: [], body: body, prefer: nil)
     }
 
+    /// `rpc` with no automatic retry of a 429 or a 5xx, for a write that
+    /// must never be sent twice. The one silent re-auth on a 401 stays.
+    func rpcWithoutRetry<T: Encodable & Sendable>(_ function: String, params: T) async throws -> Data {
+        let body = try encode(params)
+        return try await restData(method: "POST", table: "rpc/\(function)", query: [], body: body, prefer: nil, retries: false)
+    }
+
     // MARK: - Plumbing
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {
@@ -515,7 +522,8 @@ actor SupabaseAPI {
         table: String,
         query: [URLQueryItem],
         body: Data?,
-        prefer: String?
+        prefer: String?,
+        retries: Bool = true
     ) async throws -> Data {
         var attempt = 0
         while true {
@@ -546,7 +554,7 @@ actor SupabaseAPI {
             }
             request.httpBody = body
 
-            let (data, http) = try await perform(request)
+            let (data, http) = try await perform(request, retries: retries)
 
             // One silent re-auth: access tokens expire on their own schedule
             // and a kiosk that has been asleep for a day will always land
@@ -572,7 +580,7 @@ actor SupabaseAPI {
     /// Sends one request, retrying 429 / 5xx a bounded number of times and
     /// honouring `Retry-After`. Transport failures are not retried here —
     /// they mean "offline", and the connectivity monitor re-triggers.
-    private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func perform(_ request: URLRequest, retries: Bool = true) async throws -> (Data, HTTPURLResponse) {
         var attempt = 0
         while true {
             attempt += 1
@@ -590,7 +598,7 @@ actor SupabaseAPI {
             }
 
             let retryable = http.statusCode == 429 || (500...599).contains(http.statusCode)
-            guard retryable, attempt < Self.maxAttempts else { return (data, http) }
+            guard retryable, retries, attempt < Self.maxAttempts else { return (data, http) }
 
             let delay = min(
                 Self.maxRetryDelay,
